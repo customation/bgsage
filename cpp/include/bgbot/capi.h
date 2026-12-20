@@ -4,14 +4,18 @@
 // bgsage_capi — a flat C ABI over the bgbot engine core, for embedders
 // that cannot (or should not) use the Python package: engine daemons,
 // FFI bindings, GUIs. One bgsage_engine handle corresponds to one
-// evaluation level (a strategy stack); handles are cheap to keep and
-// reuse, expensive to create (weights load from disk).
+// evaluation level; handles are cheap to keep and reuse, expensive to
+// create (the model loads from disk).
+//
+// The engine underneath is the production one: the Stage 13 direct cubeful
+// engine (DirectCubefulEngine, one .dcfn model file, no bearoff database).
+// Every call here is the same C++ call the Python analyzer makes for that
+// level — see capi.cpp for the line-by-line references.
 //
 // Thread-safety: calls on ONE handle must be serialized by the caller.
-// Different handles may be used from different threads concurrently,
-// with one caveat inherited from the core: MultiPlyStrategy instances
-// share a thread-local position cache, which this API clears after
-// every N-ply evaluation (matching the Python analyzer's behavior).
+// bgsage_engine_cancel is the exception: it may be called from any thread
+// while an evaluation runs on the handle. Different handles may be used
+// from different threads concurrently.
 #ifndef BGBOT_CAPI_H
 #define BGBOT_CAPI_H
 
@@ -51,66 +55,61 @@ extern "C" {
 
 typedef struct bgsage_engine bgsage_engine;
 
-#define BGSAGE_KIND_PLY     1  // n_plies 1..4; 1 = raw NN (XG convention)
-#define BGSAGE_KIND_ROLLOUT 2  // (truncated) rollout per bgsage_rollout_config
+#define BGSAGE_KIND_PLY     1  // n_plies 1..4; 1 = raw network (XG convention)
+#define BGSAGE_KIND_ROLLOUT 2  // rollout per bgsage_rollout_config
 
-// Per-purpose trial evaluation config (mirrors core TrialEvalConfig).
-// All zeros = unset/inherit.
-typedef struct {
-    int ply;             // N-ply depth (0 = unset, 1 = raw NN)
-    int rollout_trials;  // > 0 = inner truncated rollout instead of N-ply
-    int rollout_depth;   // inner rollout truncation depth (default 5)
-    int rollout_ply;     // inner rollout decision ply (default 1)
-} bgsage_trial_eval;
+// Rollout levels — the engine's own level codes. 1T, 2T and 3T are fixed
+// recipes the engine owns; only the full rollout is configurable.
+//   1T: 72 trials,  truncation depth 5, 1-ply decisions
+//   2T: 360 trials, truncation depth 7, 2-ply decisions; checker play drops
+//       to 1-ply past late threshold 1, the cube stays 2-ply
+//   3T: 360 trials, truncation depth 7, 3-ply decisions; both drop to 2-ply
+//       past late threshold 2
+// (DirectCubefulEngine::evaluate_cube_rollout holds the authoritative table.)
+#define BGSAGE_ROLLOUT_FULL 0
+#define BGSAGE_ROLLOUT_1T   1
+#define BGSAGE_ROLLOUT_2T   2
+#define BGSAGE_ROLLOUT_3T   3
 
-// Rollout configuration (mirrors core RolloutConfig; defaults match the
-// unified create_rollout factory). The named app levels are expressible:
-//   1T: trials=72,  truncation=5, decision_ply=1, ultra_late_threshold=2
-//   2T: trials=360, truncation=7, decision_ply=2, truncation_ply=2,
-//       late_ply=1, late_threshold=1, cube.ply=2, cube_late.ply=2,
-//       ultra_late_threshold=9999
-//   3T: trials=360, truncation=7, decision_ply=3, late_ply=2,
-//       late_threshold=2, ultra_late_threshold=9999
-//   full rollout: trials=1296, truncation=0, ultra_late_threshold=9999
+// "Follow the engine's rule for this setting" in the ply fields below.
+#define BGSAGE_ROLLOUT_INHERIT (-1)
+
+// Rollout configuration. For 1T-3T only `level` and `seed` are read; the
+// remaining fields configure BGSAGE_ROLLOUT_FULL and mirror the Python
+// analyzer's full-rollout arguments.
 typedef struct {
-    int n_trials;               // default 1296
-    int truncation_depth;       // default 0 (play to completion)
-    int decision_ply;           // default 1
-    int truncation_ply;         // default -1 (= decision_ply)
-    int late_ply;               // default -1
-    int late_threshold;         // default 20
-    int ultra_late_threshold;   // default 2; 9999 disables ply drop
-    int enable_vr;              // default 1
-    int cubeful_trial_moves;    // default 1
-    int cubeful_late_threshold; // default 0
-    unsigned int seed;          // default 42
-    double target_se;           // default 0 (off)
-    int max_batches;            // default 50
-    double prefilter_threshold; // checker-play stage-1 loose cull; 0 = off
-    bgsage_trial_eval checker, checker_late, cube, cube_late;
+    int level;              // BGSAGE_ROLLOUT_*
+    int n_trials;           // default 1296
+    int truncation_depth;   // default 0 = play every trial to completion
+    int decision_ply;       // default 1
+    int truncation_ply;     // default INHERIT = decision_ply
+    int late_ply;           // default INHERIT = decision_ply
+    int late_threshold;     // default 20: moves before late_ply takes over
+    int cube_ply;           // default INHERIT = decision_ply
+    int cube_late_ply;      // default INHERIT = cube_ply when set, else late_ply
+    unsigned int seed;      // default 42
 } bgsage_rollout_config;
 
-// Fill a config with the factory defaults above.
+// Fill a config with the full-rollout defaults above.
 BGSAGE_API void bgsage_rollout_config_init(bgsage_rollout_config* config);
 
+// What a rollout level resolves to inside the engine, every field concrete
+// (no INHERIT), for callers that describe a level to a user. For
+// BGSAGE_ROLLOUT_FULL this is the default full rollout. The returned config
+// is descriptive: passing it to bgsage_engine_create is the same as passing
+// just its `level` for 1T-3T.
+BGSAGE_API int bgsage_rollout_level_params(int level, bgsage_rollout_config* out);
+
 typedef struct {
-    // Strategy family: "5nn" | "pair" | "backgame_pair" (stage9).
-    const char* strategy_type;
-    // Weight files + hidden sizes, one per NN slot (19 for backgame_pair,
-    // aliases already resolved by the caller — pass the same file twice
-    // where the canonical map collapses slots).
-    const char* const* weight_paths;
-    const int* hidden_sizes;
-    int n_weights;
-    // Bearoff database path, or NULL to run without one.
-    const char* bearoff_db_path;
+    // The Stage 13 model file (sl_s13_cubeful.dcfn).
+    const char* model_path;
 
     int kind;                       // BGSAGE_KIND_*
     int n_plies;                    // KIND_PLY: 1..4
     bgsage_rollout_config rollout;  // KIND_ROLLOUT
     int filter_max_moves;           // move filter (default 5 when 0)
     double filter_threshold;        // default 0.08 when 0
-    int threads;                    // parallel threads; 0 = auto
+    int threads;                    // parallel threads; 0 = one per logical CPU
 } bgsage_engine_config;
 
 BGSAGE_API bgsage_engine* bgsage_engine_create(
@@ -134,21 +133,26 @@ typedef struct {
 } bgsage_cube_ctx;
 
 // ── Results ─────────────────────────────────────────────────────────
+// Stage 13 values cubeful equity directly; the five probabilities and the
+// cubeless equity come from the model's cubeless head. Engine creation
+// fails for a model without that head, so every successful result carries
+// them.
 
 typedef struct {
     double win, win_gammon, win_backgammon, lose_gammon, lose_backgammon;
 } bgsage_probs;
 
 typedef struct {
-    bgsage_probs probs;   // post-move, mover's perspective
-    double cubeless;
-    double cubeful;
+    bgsage_probs probs;   // from the perspective named by the function
+    double cubeless;      // score-aware in match play
+    double cubeful;       // with the side to act taking its best cube action
 } bgsage_eval;
 
 typedef struct {
     bgsage_probs probs;   // pre-roll, mover's perspective
     double cubeless;
     double equity_nd, equity_dt, equity_dp;  // offerer's POV, normalized
+    double optimal_equity;                   // equity of the best action
     int should_double, should_take, is_beaver;
 } bgsage_cube_result;
 
@@ -162,15 +166,15 @@ typedef struct {
 
 // ── Evaluation ──────────────────────────────────────────────────────
 
-// Static evaluation of a post-move board (mover just moved; opponent on
-// roll next). Cubeful via the engine's level.
+// Evaluation of a post-move board (mover just moved; opponent on roll
+// next and free to use the cube), from the mover's perspective.
 BGSAGE_API int bgsage_post_move(
     bgsage_engine* engine, const int board[BGSAGE_BOARD_SIZE],
     const bgsage_cube_ctx* cube, bgsage_eval* out, char* err, size_t errlen);
 
 // Pre-roll evaluation of a position from the on-roll player's
-// perspective (the chance node before the mover rolls): flip, evaluate,
-// invert — the identity used across the platform.
+// perspective (the chance node before the mover rolls): flip, evaluate
+// post-move, invert — the identity used across the platform.
 BGSAGE_API int bgsage_pre_roll(
     bgsage_engine* engine, const int board[BGSAGE_BOARD_SIZE],
     const bgsage_cube_ctx* cube, bgsage_eval* out, char* err, size_t errlen);
@@ -181,16 +185,22 @@ BGSAGE_API int bgsage_cube_action(
     const bgsage_cube_ctx* cube, bgsage_cube_result* out,
     char* err, size_t errlen);
 
-// Ranked checker plays for the given dice, best first. Writes up to
-// max_moves entries; *n_out receives the count. A full legal-move list
-// never exceeds a few dozen entries; 64 is a safe buffer size.
+// Ranked checker plays for the given dice, best first; *n_out receives the
+// count. The list is never cut short: when it does not fit in max_moves
+// entries the call fails with BGSAGE_E_BUFFER_SMALL and the message names
+// the size needed.
 BGSAGE_API int bgsage_checker_play(
     bgsage_engine* engine, const int board[BGSAGE_BOARD_SIZE],
     int die1, int die2, const bgsage_cube_ctx* cube,
     bgsage_move* out, int max_moves, int* n_out, char* err, size_t errlen);
 
-// ── Progress and cancellation (rollout engines; no-ops otherwise) ───
+// ── Progress and cancellation ───────────────────────────────────────
 
+// Progress is reported by rollout engines only: the callback runs on the
+// rollout's worker threads, about every 1% of the trials. Cancellation is
+// cooperative — a rollout stops at its next trial and the call returns
+// BGSAGE_E_CANCELLED — and the flag stays set until
+// bgsage_engine_reset_cancel, so reset it before starting the next call.
 typedef void (*bgsage_progress_fn)(void* user, int done, int total);
 BGSAGE_API void bgsage_engine_set_progress(
     bgsage_engine* engine, bgsage_progress_fn fn, void* user);
@@ -199,7 +209,7 @@ BGSAGE_API void bgsage_engine_reset_cancel(bgsage_engine* engine);
 
 // ── Introspection ───────────────────────────────────────────────────
 
-// The C API's own semantic version, e.g. "0.1.0".
+// The C API's own semantic version, e.g. "0.2.0".
 BGSAGE_API const char* bgsage_capi_version(void);
 
 #ifdef __cplusplus

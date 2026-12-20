@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 Mark Higgins
 #pragma once
 
@@ -54,6 +54,8 @@ public:
 
     // Check if DB has been loaded/generated.
     bool is_loaded() const { return loaded_; }
+    // A successful load or generation changes which values this DB can serve.
+    uint64_t cache_version() const { return cache_version_; }
 
     // --- One-sided lookups ---
 
@@ -142,6 +144,7 @@ private:
     std::vector<std::array<uint16_t, MAX_ROLLS>> gammon_distributions_;
 
     bool loaded_ = false;
+    uint64_t cache_version_ = 0;
 
     // Generation helpers
     void generate_position(unsigned int index,
@@ -157,9 +160,10 @@ class BearoffStrategy : public Strategy {
 public:
     BearoffStrategy(std::shared_ptr<Strategy> base, const BearoffDB* db);
 
-    // Bearoff interception doesn't change which evaluator the cache entries
-    // belong to — share them with the wrapped strategy.
-    uint64_t eval_identity() const override { return base_->eval_identity(); }
+    uint64_t eval_identity() const override;
+    CubeVigModel cube_vig_model() const override { return base_->cube_vig_model(); }
+    bool is_stage12_funnel() const override { return base_->is_stage12_funnel(); }
+    int root_pin_for(const Board& root) const override { return base_->root_pin_for(root); }
 
     double evaluate(const Board& board, bool pre_move_is_race) const override;
 
@@ -176,7 +180,7 @@ public:
                         const Board& pre_move_board) const override;
 
     // Cube-aware overrides. When all candidates are bearoff positions, use
-    // exact DB probs and apply cl2cf per cube directly (no NN call). Otherwise
+    // exact DB probs and score the next cube decision directly. Otherwise
     // delegate to the wrapped base strategy's cubeful selection.
     int best_move_index_cubeful(
         const std::vector<Board>& candidates,
@@ -192,7 +196,40 @@ public:
         float cube_x,
         int* out_indices) const override;
 
+    int evaluate_candidates_equity(
+        const std::vector<Board>& candidates,
+        const Board& pre_move_board,
+        double* equities) const override;
+
+    int batch_evaluate_candidates_equity(
+        const std::vector<Board>& candidates,
+        const Board& pre_move_board,
+        double* equities) const override;
+
+    int batch_evaluate_candidates_equity_probs(
+        const std::vector<Board>& candidates,
+        const Board& pre_move_board,
+        double* equities,
+        std::array<float, NUM_OUTPUTS>* probs_out) const override;
+
+    int batch_evaluate_candidates_best_prob(
+        const std::vector<Board>& candidates,
+        const Board& pre_move_board,
+        double* equities,
+        std::array<float, NUM_OUTPUTS>* best_probs_out) const override;
+
+    void evaluate_indexed_candidates_probs(
+        const std::vector<Board>& cands,
+        const int* idxs,
+        int n,
+        const Board& node_board,
+        uint64_t node_id,
+        int node_depth,
+        std::array<float, NUM_OUTPUTS>* out,
+        int pinned = -1) const override;
+
     const Strategy& base() const { return *base_; }
+    const std::shared_ptr<Strategy>& shared_base() const { return base_; }
     const BearoffDB& db() const { return *db_; }
 
 private:

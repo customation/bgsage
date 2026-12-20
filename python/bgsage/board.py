@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MPL-2.0
 # Copyright (C) 2026 Mark Higgins
 """Board utilities — thin wrappers around bgbot_cpp functions.
 
@@ -31,9 +31,22 @@ def possible_moves(board: list[int], die1: int, die2: int) -> list[list[int]]:
     """Return all legal resulting board positions for the given dice.
 
     Each element is a 26-element board representing one distinct final position.
-    Returns an empty list when no legal moves exist (e.g. dancing on the bar).
+    The list is never empty: when the roll cannot be played at all (e.g. dancing
+    on the bar), the unchanged board is returned as the single result. Test for
+    that with ``result == [board]``; a single result alone may be a forced move.
     """
     return [list(b) for b in bgbot_cpp.possible_moves(board, die1, die2)]
+
+
+def possible_moves_all(board):
+    """All legal endpoints and roll masks as contiguous NumPy arrays.
+
+    Returns int8 boards of shape (N, 26) and uint32 masks of shape (N,).
+    Bit k corresponds to roll (a, b) in a=1..6, b=a..6 order. Uses the
+    native batch binding when available and an exact older-engine fallback.
+    """
+    from .move_arrays import possible_moves_all as all_moves
+    return all_moves(board)
 
 
 def possible_single_die_moves(

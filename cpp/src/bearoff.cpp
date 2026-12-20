@@ -1,10 +1,11 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 Mark Higgins
 #include "bgbot/bearoff.h"
 #include "bgbot/board.h"
-#include "bgbot/cube.h"        // for cl2cf (cube-aware BearoffStrategy)
+#include "bgbot/cube.h"        // for cube-aware checker scoring
 #include "bgbot/moves.h"
 #include "bgbot/neural_net.h"
+#include <atomic>
 #include <fstream>
 #include <algorithm>
 #include <limits>
@@ -16,6 +17,11 @@
 #include <cassert>
 
 namespace bgbot {
+
+static uint64_t next_db_version() {
+    static std::atomic<uint64_t> version{1};
+    return version.fetch_add(1, std::memory_order_relaxed);
+}
 
 // --- Binomial coefficient table ---
 
@@ -240,6 +246,13 @@ std::array<float, NUM_OUTPUTS> BearoffDB::lookup_probs(
     unsigned int p_idx = board_to_player_index(board);
     unsigned int o_idx = board_to_opponent_index(board);
 
+    // Index zero means all checkers are off. Resolve the actual payout from
+    // either perspective before convolving the two sides' remaining rolls.
+    if (p_idx == 0 || o_idx == 0) {
+        const GameResult result = check_game_over(board);
+        if (result != GameResult::NOT_OVER) return terminal_probs(result);
+    }
+
     const auto& p_dist = distributions_[p_idx];
     const auto& o_dist = distributions_[o_idx];
 
@@ -264,10 +277,9 @@ std::array<float, NUM_OUTPUTS> BearoffDB::lookup_probs(
     //     Player bears off in i rolls, opponent has had i-1 rolls.
     //
     //   post-move (post_move=true): opponent rolls first.
-    //     P(win) = sum_{i=1} P_p[i] * (1 - CDF_o[i])
+    //     P(win) = P_p[0] + sum_{i=1} P_p[i] * (1 - CDF_o[i])
     //     Player bears off in i rolls, opponent has had i rolls.
     //     Ties go to opponent (they completed their i-th roll before player).
-    //     p_dist[0] contributes 0: player already off means game was over before this eval.
 
     float p_win = 0.0f;
     if (!post_move) {
@@ -280,6 +292,7 @@ std::array<float, NUM_OUTPUTS> BearoffDB::lookup_probs(
         }
     } else {
         // Post-move: opponent rolls first, wins ties
+        p_win += p_dist[0] * SCALE;  // game just ended = certain win
         for (int i = 1; i < MAX_ROLLS; ++i) {
             float p_player_i = p_dist[i] * SCALE;
             if (p_player_i == 0.0f) continue;
@@ -319,6 +332,7 @@ std::array<float, NUM_OUTPUTS> BearoffDB::lookup_probs(
         // Post-move gammons (opponent rolls first)
         // P(gammon_win): player off in i rolls, opp has 0 off after i rolls
         if (opp_gammon) {
+            p_gammon_win += p_dist[0] * SCALE;  // game just ended, opp had 0 rolls
             for (int i = 1; i < MAX_ROLLS; ++i) {
                 float p_player_i = p_dist[i] * SCALE;
                 if (p_player_i == 0.0f) continue;
@@ -338,7 +352,10 @@ std::array<float, NUM_OUTPUTS> BearoffDB::lookup_probs(
         }
     }
 
-    return {p_win, p_gammon_win, 0.0f, p_gammon_loss, 0.0f};
+    // Summing quantized distributions in float can round past zero or one.
+    std::array<float, NUM_OUTPUTS> probs{p_win, p_gammon_win, 0.0f, p_gammon_loss, 0.0f};
+    clamp_cumulative_probs(probs);
+    return probs;
 }
 
 float BearoffDB::lookup_epc(const Board& board, int player) const {
@@ -550,6 +567,7 @@ void BearoffDB::generate() {
     generate_gammon_distributions();
 
     loaded_ = true;
+    cache_version_ = next_db_version();
 }
 
 void BearoffDB::generate_gammon_distributions() {
@@ -746,6 +764,7 @@ bool BearoffDB::load(const std::string& path) {
 
     if (!binom_initialized_) init_binom();
     loaded_ = in.good();
+    cache_version_ = loaded_ ? next_db_version() : 0;
     return loaded_;
 }
 
@@ -753,6 +772,18 @@ bool BearoffDB::load(const std::string& path) {
 
 BearoffStrategy::BearoffStrategy(std::shared_ptr<Strategy> base, const BearoffDB* db)
     : base_(std::move(base)), db_(db) {}
+
+uint64_t BearoffStrategy::eval_identity() const {
+    const uint64_t base_id = base_->eval_identity();
+    const uint64_t db_version = db_->cache_version();
+    if (!db_version) return base_id;
+    // Spread two small, sequential IDs across the 64-bit cache fingerprint.
+    // Applying the SplitMix64 finalizer at each layer also preserves DB order.
+    uint64_t h = base_id ^ (db_version * 0x9e3779b97f4a7c15ULL);
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
+    return h ^ (h >> 31);
+}
 
 double BearoffStrategy::evaluate(const Board& board, bool pre_move_is_race) const {
     if (db_->is_bearoff(board)) {
@@ -873,7 +904,7 @@ void BearoffStrategy::best_move_index_cubeful_multi(
         return;
     }
 
-    // All bearoff: look up exact probs once per candidate, then loop cl2cf
+    // All bearoff: look up exact probs once per candidate, then score the next turn
     // per cube state. No NN call needed.
     const int n = static_cast<int>(candidates.size());
     std::vector<std::array<float, NUM_OUTPUTS>> probs_per(n);
@@ -885,13 +916,192 @@ void BearoffStrategy::best_move_index_cubeful_multi(
         int best_idx = 0;
         float best_cf = -std::numeric_limits<float>::infinity();
         for (int i = 0; i < n; ++i) {
-            float cf = cl2cf(probs_per[i], cubes[c], cube_x);
+            float cf = evaluate_checker_vig_1ply(candidates[i], probs_per[i], cubes[c], *this, cube_x);
             if (cf > best_cf) {
                 best_cf = cf;
                 best_idx = i;
             }
         }
         out_indices[c] = best_idx;
+    }
+}
+
+namespace {
+
+inline int eval_bearoff_or_forward(
+    const Strategy& base,
+    const BearoffDB& db,
+    const std::vector<Board>& candidates,
+    const Board& pre_move_board,
+    double* equities,
+    std::array<float, NUM_OUTPUTS>* probs_out,
+    std::array<float, NUM_OUTPUTS>* best_probs_out)
+{
+    const int n = static_cast<int>(candidates.size());
+    if (n <= 0) return -1;
+
+    bool any_bearoff = false;
+    bool all_exact = true;
+    for (int i = 0; i < n; ++i) {
+        const Board& c = candidates[i];
+        if (check_game_over(c) != GameResult::NOT_OVER) continue;
+        if (db.is_bearoff(c)) {
+            any_bearoff = true;
+        } else {
+            all_exact = false;
+        }
+    }
+
+    if (!any_bearoff) {
+        if (probs_out) {
+            return base.batch_evaluate_candidates_equity_probs(
+                candidates, pre_move_board, equities, probs_out);
+        }
+        if (best_probs_out) {
+            return base.batch_evaluate_candidates_best_prob(
+                candidates, pre_move_board, equities, best_probs_out);
+        }
+        return base.batch_evaluate_candidates_equity(
+            candidates, pre_move_board, equities);
+    }
+
+    if (all_exact) {
+        int best_idx = 0;
+        double best_eq = -1e30;
+        std::array<float, NUM_OUTPUTS> best_p{};
+        for (int i = 0; i < n; ++i) {
+            const GameResult r = check_game_over(candidates[i]);
+            const auto p = (r != GameResult::NOT_OVER)
+                ? terminal_probs(r)
+                : db.lookup_probs(candidates[i], /*post_move=*/true);
+            const double eq = compute_equity(p);
+            if (equities) equities[i] = eq;
+            if (probs_out) probs_out[i] = p;
+            if (eq > best_eq) {
+                best_eq = eq;
+                best_idx = i;
+                if (best_probs_out) best_p = p;
+            }
+        }
+        if (best_probs_out) *best_probs_out = best_p;
+        return best_idx;
+    }
+
+    // Mixed bearoff / non-bearoff batch: run base batch first so non-bearoff
+    // candidates preserve delta evaluation from pre_move_board, then patch exact DB slots.
+    thread_local std::vector<double> tmp_eq;
+    thread_local std::vector<std::array<float, NUM_OUTPUTS>> tmp_probs;
+    double* eq_ptr = equities ? equities : (tmp_eq.resize(n), tmp_eq.data());
+    auto* pr_ptr = probs_out ? probs_out : (tmp_probs.resize(n), tmp_probs.data());
+
+    base.batch_evaluate_candidates_equity_probs(candidates, pre_move_board, eq_ptr, pr_ptr);
+
+    int best_idx = 0;
+    double best_eq = -1e30;
+    for (int i = 0; i < n; ++i) {
+        if (check_game_over(candidates[i]) == GameResult::NOT_OVER && db.is_bearoff(candidates[i])) {
+            pr_ptr[i] = db.lookup_probs(candidates[i], /*post_move=*/true);
+            eq_ptr[i] = compute_equity(pr_ptr[i]);
+        }
+        if (eq_ptr[i] > best_eq) {
+            best_eq = eq_ptr[i];
+            best_idx = i;
+        }
+    }
+    if (best_probs_out) *best_probs_out = pr_ptr[best_idx];
+    return best_idx;
+}
+
+} // namespace
+
+int BearoffStrategy::evaluate_candidates_equity(
+    const std::vector<Board>& candidates,
+    const Board& pre_move_board,
+    double* equities) const
+{
+    if (!base_->is_stage12_funnel()) {
+        return Strategy::evaluate_candidates_equity(candidates, pre_move_board, equities);
+    }
+    return eval_bearoff_or_forward(*base_, *db_, candidates, pre_move_board, equities, nullptr, nullptr);
+}
+
+int BearoffStrategy::batch_evaluate_candidates_equity(
+    const std::vector<Board>& candidates,
+    const Board& pre_move_board,
+    double* equities) const
+{
+    if (!base_->is_stage12_funnel()) {
+        return Strategy::batch_evaluate_candidates_equity(candidates, pre_move_board, equities);
+    }
+    return eval_bearoff_or_forward(*base_, *db_, candidates, pre_move_board, equities, nullptr, nullptr);
+}
+
+int BearoffStrategy::batch_evaluate_candidates_equity_probs(
+    const std::vector<Board>& candidates,
+    const Board& pre_move_board,
+    double* equities,
+    std::array<float, NUM_OUTPUTS>* probs_out) const
+{
+    if (!base_->is_stage12_funnel()) {
+        return Strategy::batch_evaluate_candidates_equity_probs(
+            candidates, pre_move_board, equities, probs_out);
+    }
+    return eval_bearoff_or_forward(*base_, *db_, candidates, pre_move_board, equities, probs_out, nullptr);
+}
+
+int BearoffStrategy::batch_evaluate_candidates_best_prob(
+    const std::vector<Board>& candidates,
+    const Board& pre_move_board,
+    double* equities,
+    std::array<float, NUM_OUTPUTS>* best_probs_out) const
+{
+    if (!base_->is_stage12_funnel()) {
+        return Strategy::batch_evaluate_candidates_best_prob(
+            candidates, pre_move_board, equities, best_probs_out);
+    }
+    return eval_bearoff_or_forward(*base_, *db_, candidates, pre_move_board, equities, nullptr, best_probs_out);
+}
+
+void BearoffStrategy::evaluate_indexed_candidates_probs(
+    const std::vector<Board>& cands,
+    const int* idxs,
+    int n,
+    const Board& node_board,
+    uint64_t node_id,
+    int node_depth,
+    std::array<float, NUM_OUTPUTS>* out,
+    int pinned) const
+{
+    if (!base_->is_stage12_funnel()) {
+        Strategy::evaluate_indexed_candidates_probs(
+            cands, idxs, n, node_board, node_id, node_depth, out, pinned);
+        return;
+    }
+    if (n <= 0) return;
+    int remaining = 0;
+    bool any_bearoff = false;
+    for (int j = 0; j < n; ++j) {
+        if (db_->is_bearoff(cands[idxs[j]])) { any_bearoff = true; break; }
+    }
+    if (!any_bearoff) {
+        base_->evaluate_indexed_candidates_probs(
+            cands, idxs, n, node_board, node_id, node_depth, out, pinned);
+        return;
+    }
+    thread_local std::vector<int> rest;
+    rest.resize(n);
+    for (int j = 0; j < n; ++j) {
+        const int idx = idxs[j];
+        const Board& c = cands[idx];
+        if (db_->is_bearoff(c)) {
+            out[idx] = db_->lookup_probs(c, /*post_move=*/true);
+        } else {
+            rest[remaining++] = idx;
+        }
+    }
+    if (remaining > 0) {
+        base_->evaluate_indexed_candidates_probs(
+            cands, rest.data(), remaining, node_board, node_id, node_depth, out, pinned);
     }
 }
 

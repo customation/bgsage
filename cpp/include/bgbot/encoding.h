@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 Mark Higgins
 #pragma once
 
@@ -9,6 +9,12 @@ namespace bgbot {
 
 constexpr int TESAURO_INPUTS = 196;
 constexpr int EXTENDED_CONTACT_INPUTS = 244;
+constexpr int INPUT_DELTA_LIMIT = 64;
+
+// Compare two boards in the same network's encoding. Writes differences in
+// ascending feature order. A result of INPUT_DELTA_LIMIT requests dense inference.
+int board_input_deltas(const Board& board, const Board& base, const float* saved_inputs,
+                       bool tesauro, int* indices, float* values, bool save_checker_tactics = false);
 
 // Compute the 196 Tesauro inputs from a board position.
 // The board is always from player 1's perspective (player on roll).
@@ -59,6 +65,66 @@ std::array<float, TESAURO_INPUTS> compute_tesauro_inputs(const Board& board);
 //   [121]:     I_BACKRESCAPES: back rescue escapes / 36
 //   [122-243]: Player 2 (same layout, offset by 122)
 std::array<float, EXTENDED_CONTACT_INPUTS> compute_extended_contact_inputs(const Board& board);
+
+// The checker network and cube-vig network encode opposite views of the
+// same endpoint. Each side's 26 tactical inputs simply exchange places.
+void remember_checker_contact_inputs(const Board& endpoint, const float* player_aux,
+                                    const float* opponent_aux);
+// The trained cube networks consume the tactical blocks at [96,122) and
+// [218,244) of the full checker encoding. Pack the two sides consecutively.
+using CubeVigTactics = std::array<float, 52>;
+constexpr int cube_tactical_index(int full_index) {
+    return full_index < 122 ? full_index - 96 : full_index - 192;
+}
+CubeVigTactics compute_cube_vig_tactics(const Board& board);
+void fill_cube_vig_tactics(const Board& board, float* out52);
+
+// Stage 12 HybridNNUE-Funnel contact globals (52 exact contact_aux tactical inputs
+// + 4 race/prime summary globals = 56 floats, multiple of 8 for AVX2).
+constexpr int EXT56_GLOBALS = 56;
+// Stage 12 dedicated backgame-family contact globals: EXT56 + 24 exact O(1)
+// snake / far-prime / massive / anchor-depth / crunch tactical globals (12 per side = 80 floats).
+constexpr int BG80_GLOBALS = 80;
+// Stage 12 Gen-2 extended contact globals: EXT56 + 32 exact 21-roll constructive
+// 2-die bitboard tactical globals (16 player + 16 opponent = 88 floats, multiple of 8).
+constexpr int EXT88_GLOBALS = 88;
+// Stage 12 full backgame + 21-roll constructive globals: EXT88 + 24 O(1) backgame/snake/massive globals.
+constexpr int BG112_GLOBALS = 112;
+struct ContactAux56Meta {
+    int p_on = 0;
+    int o_on = 0;
+    int p_pips = 0;
+    int o_pips = 0;
+    unsigned p_made = 0;
+    unsigned o_made_in_p_view = 0;
+    int front_in_opp_view = 0; // 25 - smallest point > 0 with player checker (0 if none)
+};
+ContactAux56Meta compute_contact_aux_56(
+    const Board& board, float* out56, bool save_checker_tactics = false);
+ContactAux56Meta compute_contact_aux_56_delta(
+    const Board& board, const Board& base, uint32_t changed_mask24,
+    const float* saved_aux56, int base_front_in_opp_view,
+    float* out56, bool save_checker_tactics = false);
+ContactAux56Meta compute_contact_aux_bg80(
+    const Board& board, float* out80, bool save_checker_tactics = false);
+ContactAux56Meta compute_contact_aux_bg80_delta(
+    const Board& board, const Board& base, uint32_t changed_mask24,
+    const float* saved_aux80, int base_front_in_opp_view,
+    float* out80, bool save_checker_tactics = false);
+ContactAux56Meta compute_contact_aux_88(
+    const Board& board, float* out88, bool save_checker_tactics = false);
+ContactAux56Meta compute_contact_aux_88_delta(
+    const Board& board, const Board& base, uint32_t changed_mask24,
+    const float* saved_aux88, int base_front_in_opp_view,
+    float* out88, bool save_checker_tactics = false);
+ContactAux56Meta compute_contact_aux_bg112(
+    const Board& board, float* out112, bool save_checker_tactics = false);
+ContactAux56Meta compute_contact_aux_bg112_delta(
+    const Board& board, const Board& base, uint32_t changed_mask24,
+    const float* saved_aux112, int base_front_in_opp_view,
+    float* out112, bool save_checker_tactics = false);
+void compute_constructive16_for_test(
+    const Board& board, float* player16, float* opponent16, bool force_scalar = false);
 
 // --- Helper functions for extended encoding ---
 // These are exposed for testing/validation.
@@ -175,6 +241,8 @@ enum class GamePlan { PURERACE, RACING, ATTACKING, PRIMING, ANCHORING };
 // Classify the game plan for the player on roll.
 // Board must be from the player's perspective (player = positive checkers).
 GamePlan classify_game_plan(const Board& board);
+// Same classifier for a known contact board with precomputed pip counts.
+GamePlan classify_contact_game_plan(const Board& board, int player_pips, int opponent_pips);
 
 // Human-readable name for a game plan.
 const char* game_plan_name(GamePlan gp);

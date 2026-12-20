@@ -1,6 +1,6 @@
 # bgsage — Open Sage Bot Engine Library
 
-Neural-network backgammon engine with C++ core and Python interface. Licensed under AGPL-3.0-or-later.
+Neural-network backgammon engine with C++ core and Python interface. Licensed under MPL-2.0.
 
 ## Repo Boundary Rule
 
@@ -129,10 +129,17 @@ all scripts and the analyzer use by default. It is defined in one place:
 
 ```python
 # python/bgsage/weights.py
-PRODUCTION_MODEL: str = "stage5"   # ← change this line to promote a new model
+PRODUCTION_MODEL: str = "stage13"   # ← change this line to promote a new model
 ```
 
-The `MODELS` registry maps model names to their hidden sizes and weight file patterns:
+**Stage 13 (`stage13`) is the production model** (since 2026-12-12): a single-file
+direct cubeful engine, described in "Stage 13 (S13)" near the end of this file.
+Before it: S11R3 (`stage11r3`, 2026-12-08 to 12-09), then Stage 12 (`stage12`,
+2026-12-09 to 12-12). Every other entry in the registry is kept for comparison.
+
+The `MODELS` registry maps model names to their hidden sizes and weight files (the
+snippet shows the classic 5-NN entries; newer ones name their files with `files` or
+`extra_backgame` and their strategy type with `plans`):
 
 ```python
 MODELS = {
@@ -169,7 +176,8 @@ python scripts/run_full_benchmark.py --model stage3
 **IMPORTANT: When writing scripts or code that needs checker play or cube action
 analysis without targeting a specific model, always use `BgBotAnalyzer` from
 `bgsage`.** This is the standard model-independent Python interface — it
-abstracts away whether the production model is a 5-NN or 17-NN pair strategy.
+abstracts away whether the model is a 5-NN, pair, phased-backgame or (like the
+production Stage 13) direct cubeful strategy.
 Do NOT call low-level `bgbot_cpp` functions directly (e.g.
 `cube_decision_nply`, `cube_decision_nply_pair`) unless you need to target a
 specific model type or need parameters not exposed by the public API.
@@ -265,6 +273,13 @@ Given a pre-roll board position and cube information, return cubeful equity
 information for the three cube states (No Double, Double/Take, Double/Pass),
 cubeless equity, and cubeless probabilities.
 
+At 2-4 ply the cubeless probabilities are those of the cube decision's own
+search, which picks every move by cubeful equity at the given cube and score.
+They therefore follow the match score (the same position at 1-away/4-away and
+in an unlimited game reports different gammon rates), and they describe the
+same plays as the equities. An exact bearoff position reports the bearoff
+database's probabilities instead.
+
 **Python** — `BgBotAnalyzer.cube_action()` (`python/bgsage/analyzer.py`):
 ```python
 from bgsage import BgBotAnalyzer
@@ -335,15 +350,17 @@ redouble; per-roll equities reflect the opponent's optimal cube action at the
 doubled cube level, scaled back to per-initial-cube units. The weighted average
 of `cubeful_equity` across all 21 DT player rolls equals `equity_dt`.
 
-Move selection at both captured levels uses 1-ply cubeless equity (this is what
-keeps the ND and DT boards identical — cube state never affects the pick), with
-the same PubEval keep-15 prefilter the recursion applies when a roll has >16
-candidates. Note the recursion's own interior picks below these levels are 1-ply
-CUBEFUL (see "N-Ply Cubeful Algorithm"), so per-roll detail equities can diverge
-slightly from standalone (N-1)-ply evaluations of the same boards. Equities are
-evaluated at (N-1)-ply for player rolls and (N-2)-ply for opponent rolls — so at
-3-ply, player-roll equities are 2-ply accurate and opponent-roll equities use
-1-ply Janowski.
+The details are captured from the cube decision's own search (see "N-Ply
+Cubeful Algorithm"), so a details call returns exactly the headline equities
+and probabilities of a plain call, root routing included. Every move in it is
+picked by 1-ply cubeful equity against the first (No Double) cube state, after
+the PubEval keep-15 prefilter when a roll has >16 candidates; that shared pick
+is what keeps the ND and DT boards identical. It also means a DT per-roll value
+can differ slightly from a standalone (N-1)-ply evaluation at the doubled cube,
+which would pick its moves with the cube on 2. Equities are evaluated at
+(N-1)-ply for player rolls and (N-2)-ply for opponent rolls — so at 3-ply,
+player-roll equities are 2-ply accurate and opponent-roll equities use 1-ply
+Janowski.
 
 **2-ply behavior**: at 2-ply only the player-roll level is captured — the
 opponent-roll level would sit below the 1-ply leaf. Each post-move position is
@@ -708,10 +725,32 @@ The goal is to benchmark Sage's evaluations against XG (eXtreme Gammon),
 historically considered the strongest backgammon engine. There are two
 natural approaches:
 
-1. **Head-to-head play** — Sage and XG play thousands of games against
-   each other; tally points. XG has no API, so feeding moves between the
-   two engines is a manual click-through ritual. Even at one game a minute,
-   reaching a meaningful sample size takes far too long to be practical.
+1. **Head-to-head play** — Sage and XG play games against each other;
+   tally points. XG has no API, so `scripts/play_sage_vs_xg.py` gets XG's
+   moves out of its own analysis: Sage plays both sides of a money game,
+   the transcript is batch-analysed in XG, the first opponent decision that
+   differs from XG's #1 is replaced by XG's move and the game replayed from
+   there with fresh dice, until every opponent move is XG's (XG's "too good
+   to double", `flag_double == -1`, counts as no double).
+   `scripts/run_sage_vs_xg_games.py <n_games> [--level 3P]` plays a series
+   (seeds continue from `logs/sage_vs_xg.txt`, one `seed, level: ±score`
+   line per converged game) and prints the mean points per game with its
+   standard error. XG must be running on the Windows desktop: each
+   iteration drives its Batch Analyze dialog through
+   `scripts/xg_batch_analyze.py` — an Anthropic Computer Use agent
+   (`ANTHROPIC_API_KEY` in the environment or `bgsage/.env`; `pyautogui`
+   takes the mouse and keyboard for about a minute per iteration). Its
+   `run_computer_use(prompt)` is the reusable driver. For a FIXED dialog flow
+   prefer `scripts/xg_batch_win.py` — pywinauto (Win32 backend) driving the
+   Batch Analyze form's real controls (`TBatchDlg`: Choose / Start buttons,
+   the check boxes, the per-player "Analyze Level" combo, which lists XG's
+   analysis PROFILES such as `Sage2P` / `Sage3P` / `Custom Setting 4Ply` /
+   `Custom Setting ++`, and the Open dialog's list view for a select-all;
+   the menu bar is a Delphi action bar, opened by clicking "Analyze" ~353 px
+   from the window's left edge). No vision model, no API cost, deterministic
+   — measured 2026-09-06: the Computer Use agent could not finish the same
+   flow on the 7,680-px-wide desktop. `xg_folder_batch.py` uses it to
+   Batch-Analyze the folder-benchmark shards a level at a time.
 
 2. **Sage plays itself; XG scores it** — Sage plays both sides of many
    games, each game is exported as text, and XG's *Batch Analyze* feature
@@ -1023,6 +1062,11 @@ The hybrid mode affects:
 
 **Move filter**: After 1-ply scoring, keep top `max_moves` within `threshold` equity.
 Default TINY: 5 moves, 0.08 threshold.
+**The ranked list never carries a 1-ply value in its top two**: pruned
+candidates keep their 1-ply equity, which is not on the survivors' N-ply
+scale, so whichever of #1/#2 is stale is promoted (evaluated at N-ply) and
+the list re-sorted until both are full-depth. See Stage 11s for the bug
+this replaced.
 
 ### Iterative Deepening Filter Chain
 
@@ -1161,6 +1205,8 @@ cubeless: post-move probs at 2-4 ply + contact/race benchmark ER) — each
 supports `--save`/`--compare` with a material band of max(SE, 0.01) for
 equities and 0.005 for probabilities (the cubeless rollout bench widens the
 prob band to each prob's own SE).
+
+**Recorded rollouts** (`BgBotAnalyzer.record_paths`, keeping every trial's steps, roll luck and decision analytics) run through the same trial driver as cube decisions, and with recording off must stay byte-identical (`tests/test_record_paths.py`): see **`ROLLOUT.md` §18**.
 
 ### Truncated Rollouts (XG Roller-style)
 
@@ -1473,7 +1519,7 @@ this array:
    improves equity (`min(rDT, rDP) > rND`), the result is `min(rDT, rDP)`;
    otherwise the result is `rND`.
 
-**Recursion (`cubeful_recursive_multi`):**
+**Recursion (`cubeful_eval_recursive` in `cpp/src/cube_eval.cpp`):**
 
 - **Leaf (plies=0):** Single NN eval -> cubeless probs. Expand via make_cube_pos,
   apply Janowski (`cl2cf`) to each expanded state, collapse via get_ecf3.
@@ -1533,18 +1579,21 @@ double; trailer should double immediately.
 **Equities are always normalized:** DP = +1.0 in equity space for both money and match
 (by definition of the `mwc2eq` linear normalization). ND and DT vary by score.
 
-## Current Best Scores (Production Model: stage5)
+## Stage 5 Scores (historical baseline — NOT the production model)
 
-| Metric | 1-ply | Target |
+These are Stage 5's numbers, kept as the baseline the later stages are measured
+against. **The production model is `stage13`, Stage 13** (`PRODUCTION_MODEL` in
+`python/bgsage/weights.py`, since 2026-12-12); see "Stage 13 (S13)" below. The
+1-ply contact/race ER and PubEval figures here have not been re-run for Stage 13 —
+measure it before quoting a headline 1-ply ER for the current engine.
+
+| Metric (Stage 5) | 1-ply | Target |
 |--------|-------|--------|
 | Contact ER | 9.87 | < 10.5 |
 | Race ER | 0.95 | < 0.643 |
 | vs PubEval | +0.633 | > +0.63 |
 
-Benchmark PR (103k decisions): 1-ply=2.47, 2-ply=1.85, 3-ply=1.53.
-
-The production model is defined in `python/bgsage/weights.py` — see "Production Model"
-section above. See `MODEL_BENCHMARKS.md` for full comparison of all trained models.
+Benchmark PR (103k decisions), Stage 5: 1-ply=2.47, 2-ply=1.85, 3-ply=1.53.
 
 ## Stage 6 (S6) — Mid-Size Model
 
@@ -1897,9 +1946,9 @@ Keep this in mind when comparing results.
   share the same cache. Call `clear_cache()` between strategy comparisons.
 - Rollout `NeuralNetwork` transposed-weight init uses `std::call_once` for thread safety
 
-## Back Game Data Files
+## Backgame Data Files
 
-Back game positions and rollout probabilities for training specialized back game NNs.
+Backgame positions and rollout probabilities for training specialized backgame NNs.
 All files in `data/`. Generated by `scripts/generate_backgame_data.py` (positions)
 and `scripts/rollout_backgame_positions.py` (rollout probabilities via Parallelizor).
 
@@ -1929,26 +1978,26 @@ decisions throughout, PubEval 20/15 prefilter, VR enabled.
 | `opponent-backgame-train-rollout` | Rolled-out probs for opponent BG training |
 | `opponent-backgame-benchmark-rollout` | Rolled-out probs for opponent BG benchmark |
 
-### Back game criteria
+### Backgame criteria
 
-A position qualifies as a **player back game** if: game plan pair is (anchoring,
+A position qualifies as a **player backgame** if: game plan pair is (anchoring,
 racing), player is behind in the race (higher pip count), and player holds ≥2
-anchors in the opponent's home board (points 19-24). **Opponent back game** is the
+anchors in the opponent's home board (points 19-24). **Opponent backgame** is the
 mirror: (racing, anchoring) pair with opponent behind and holding ≥2 anchors in
 player's home board (points 1-6).
 
 ### Benchmark ER (1-ply Stage 8)
 
-Player back game: **45.98** (vs overall contact ER of 9.49 — 4.8× worse).
+Player backgame: **45.98** (vs overall contact ER of 9.49 — 4.8× worse).
 
-### Stage 9 Back Game NN Training Process
+### Stage 9 Backgame NN Training Process
 
-The Stage 9 back game NNs (player_bg, opponent_bg) are trained iteratively,
+The Stage 9 backgame NNs (player_bg, opponent_bg) are trained iteratively,
 re-rolling out training and benchmark data between rounds to improve target
 quality as the model improves.
 
 **Round 1 — Bootstrap from S8 rollouts:**
-1. Roll out all player/opponent back game training and benchmark positions using
+1. Roll out all player/opponent backgame training and benchmark positions using
    Stage 8 pair model (1,296 trials, 3-ply cubeless decisions throughout, PubEval
    20/15 prefilter, VR enabled). Output: `*-backgame-*-rollout` files.
 2. SL training for both player_bg and opponent_bg NNs:
@@ -1959,15 +2008,15 @@ quality as the model improves.
 **Round 2 — Re-rollout with improved model:**
 1. Re-roll out all training and benchmark positions using the Stage 9 model
    (same rollout settings: 1,296 trials, 3-ply, VR, PubEval prefilter). The
-   improved back game NNs produce more accurate rollout targets.
+   improved backgame NNs produce more accurate rollout targets.
 2. Redo SL training with the same schedule:
    - 100k steps @ α=3.1
    - 250k steps @ α=1.0
    - Starting from round 1's best weights
 
 The re-rollout step is necessary because the S8 rollout targets have ~22 ER
-noise on back game positions (measured by comparing S8 vs S9 rollouts on 10
-random positions). Once the model's back game ER drops below ~20, the training
+noise on backgame positions (measured by comparing S8 vs S9 rollouts on 10
+random positions). Once the model's backgame ER drops below ~20, the training
 data noise becomes the limiting factor for further improvement.
 
 ### Stage 10 (S10) — Gated Paskogammon Backgame Hybrid
@@ -2030,6 +2079,774 @@ positions where the blend weight > 0 (`generate_pasko_data.py --gate`). On a new
 28.97** (−42% vs S9). v3 = SL on the gated 100k/side train set warm-started from
 the shipped v1 nets, then one warm-restart. (Warm-starting from the TD net lands
 ~1.4 ER worse; a further restart gains <0.1 — converged.)
+
+### Stage 11 (S11) — the backgame-aware phased model
+
+**The registry's first Stage 11 entry, `stage11` (S11R1), is the 24-NN phased layout**
+(Stage 9's 17 standard nets + the category trio + P3 + containment + snake +
+massive), i.e. what the sections below arrived at. The intermediate names
+those sections use — the 20-NN trio, `stage11p` (22), `stage11s` (23),
+`stage11m` (24) — are the history of how it was built and no longer
+resolve; the C++ strategy still accepts 22 or 23 paths for A/B work.
+**`stage11r3` (S11R3) was the production model from 2026-12-08 to 2026-12-09**
+(then Stage 12; the production model is now Stage 13, `stage13`): S11R2 (`stage11r`, the same layout with retrained
+specialists; see "S11R2" at the end of the Stage 11 sections) with nets 00 and 05
+retrained on Sage-played rollouts (the two sections after it). `stage11` is S11R1, the first round, kept for
+comparison; results below labelled `stage11` are S11R1's.
+
+#### The categorized backgame trio (the first step)
+
+Stage 11 replaces Stage 9's two backgame NNs (player/opponent) with **three,
+selected by the backgame's CATEGORY — the same NN whichever side holds it**:
+
+| Index | NN | Categories | Anchor rule |
+|-------|----|-----------|-------------|
+| 17 | `bg_deep` | 21, 31, 32 | both anchors on the 1/2/3 points |
+| 18 | `bg_middle` | 41, 42, 51, 52 | one anchor on the 1/2 point, one higher |
+| 19 | `bg_double` | 43, 53, 54 | exactly two anchors, none deeper than the 3-pt |
+
+With 3+ anchors: deep when at least two sit on the 1/2/3 points, else middle
+(never double). The 6-point counts as an anchor (Stage 9 detection convention);
+pairs with a 6-anchor map by the same min/max rules ({1,6}/{2,6} middle, the
+rest double). **Detection itself is Stage 9's, unchanged**: plan pair
+(anchoring, racing), backgame side behind on pips, 2+ anchors in the opponent's
+home board. The category is perspective-invariant.
+
+**Where it lives.** `BackgameCategory` + free `backgame_category(board)` +
+`category_from_anchor_mask` / `backgame_category_given_plans` in
+`neural_net.h/.cpp`; `BackgameAwarePairStrategy` accepts **20** NNs
+(`NUM_BACKGAME_PAIR_NNS_CATEGORIZED`) and routes detected backgames to
+17/18/19 by category — with 19 or 21 NNs behaviour is exactly S9/S10. The
+`stage11` registry entry in `weights.py` carries S9's 17 standard NNs
+unchanged plus `sl_s11_bg_{deep,middle,double}.weights.best` via
+`extra_backgame` (plans type `backgame_pair_categorized`; dispatches to the
+same C++ class). Python: `bgbot_cpp.backgame_category(board)` returns
+`"deep"/"middle"/"double"/"none"`. Tests: `tests/test_backgame_category.py`.
+
+**Training step 1 — truncated TD** (`td_train_backgame_truncated` in
+`training.h/.cpp`, driver `scripts/run_s11_backgame_td.py`): each backgame NN
+starts from random small weights and trains by TD(0) self-play with games that
+
+* start from the category's reference positions
+  (`backgame_ref_positions/benchmark/<folder> starting.txt`, cycled, a coin
+  picking the first mover);
+* are played with 1-ply decisions by the training NN;
+* END when a post-move position is no longer in ANY backgame category — the
+  terminal TD target is then **Stage 9's 3-ply cubeless post-move eval** of
+  that position, standing in for the game outcome exactly as the 0/1 outcome
+  vector does at a real terminal (which still ends the game the ordinary way —
+  a backgame can lose by bear-off with the anchors still held).
+
+Progress is scored pasko-style (mean |equity − target| × 1000) against the
+`data/*-backgame-benchmark-rollout` rows falling in the training category.
+Outputs `models/td_s11_bg_<cat>.weights(.best)`; promote by copying the three
+`.best` files to the `sl_s11_bg_*` names the registry points at.
+
+```bash
+py -3.14 scripts/run_s11_backgame_td.py --category deep --n-games 200000
+py -3.14 scripts/run_s11_backgame_td.py --category all
+```
+
+**Training step 2 — SL on rollout targets** (the quality stage, mirroring how
+Stage 9's backgame nets were made). ``scripts/segregate_s11_backgame_data.py``
+splits every backgame-labelled rollout pile from the S9/S10 eras (the
+player/opponent S9 sets plus the three pasko families; ``.s8`` targets and the
+position-only ``*-data`` files skipped) into
+``data/s11-bg-<cat>-{train,benchmark}-rollout`` by ``backgame_category`` —
+about 245k/167k/94k train rows for deep/middle/double, benchmarks held out
+and deduplicated against train. Every row in those piles passes S11 detection
+(0 dropped), and ``pasko-gated-remainder`` is entirely duplicates of the gated
+sets. ``scripts/run_s11_backgame_sl.py`` then trains each category NN with the
+S9 backgame recipe (GPU ``cuda_supervised_train_preencoded``, 2,500-epoch
+chunks at batch 4096, 100k ep @ a=3.1 then 250k @ a=1.0, best-ER
+checkpointing), warm-started from the TD bootstrap by default, writing
+``models/sl_s11_bg_<cat>.weights.best`` — the exact filenames the ``stage11``
+registry loads. ~2 h per category on the RTX 4070S.
+
+**Measured path lengths** (why truncated games are short): under S9 1-ply play
+from the deep seeds, the region exits after a median of ~9 half-moves — mostly
+because the PLAN PAIR flips (the racer starts `attacking`, or the backgame side
+reads as `priming`) while the anchors are still physically held, which is
+inherited Stage 9 detection behaviour. Under a random-init NN it is ~4
+half-moves, lengthening as the NN learns. The S9 3-ply reference eval is ~10 ms
+cold and cached across games (16 recurring seeds), so TD throughput stays high.
+
+**The flee equilibrium — why `--anchor-boundary` exists** (measured on a 200k
+deep run, 2026-08-29). Plain truncated TD converges CORRECTLY to the value of
+the truncated game under its own play — and that game's optimal policy is
+degenerate. Interior states are worth what the net's own (weak) continuation
+makes them (net −1.02 vs an independent on-policy Monte-Carlo estimate −1.01,
+corr 0.93), while crossing the boundary swaps the appraiser to Stage 9, whose
+grades assume EXPERT continuation (backgame-side exits −0.79 vs the true
+good-play interior value −0.60; measured play-quality wedge S9 − V_pi = +0.39).
+So handing the position to the expert appraiser beats keeping it, the backgame
+side (which holds exit moves on 77% of its rolls; the racer holds 0%) exits in
+median 1 half-move, paths collapse (3.8 → 2.8 over training while the
+stay-vs-exit value gap grows −0.03 → +0.24 and exit-choice rises 42% → 94%),
+and the benchmark ER plateaus (~262 by game 15k, flat thereafter, vs S9's 22).
+It is one-sided because the subsidy is proportional to each side's own
+incompetence gap — the racer's decisions here cost only ~0.03/move vs S9, so it
+has no wedge to chase and every true-equity reason to welcome the opponent's
+exits. `anchor_boundary` adds one supervised update per game — the exit
+position itself toward its S9 eval — which re-grounds the slice to expert
+scale: at 15k games, exit-choice 72% → 21%, backgame-side move cost
+0.216 → 0.046 equity, path median ~10 half-moves (S9-play territory), ER 250
+and still falling where the plain run had plateaued. `boundary_extra_plies` (the grace period) attacks
+the same disease from the other side: the path plays N more half-moves past
+the first out-of-region position (updates continuing, the net still moving)
+before the Stage 9 grade is taken, so the boundary zone becomes trained input
+and fleeing means living with your own play N moves longer. Measured on
+30k-game deep runs (play cost = mean equity lost per backgame-side seed
+choice vs S9-3P; N=0 is the plain trainer, byte-verified):
+
+    N=0: cost 0.202, exits 71%, ER 301 (the flee equilibrium)
+    N=2/4/6/10: cost 0.045/0.043/0.042/0.041, exits ~19-26%, ER 260/252/225/222
+    anchor only: cost 0.033, ER 226
+    N=6 + anchor: cost 0.034, ER 206 (best) and still falling
+
+Even N=2 removes the equilibrium; larger N mainly lowers target noise (the
+grade lands where positions are settled and Stage 9 is reliable). The
+recommended mode for any real S11 training run is anchor_boundary +
+boundary_extra_plies ~6 — the driver's defaults. A 30k-game A/B/C
+(`ref_move_games`: S9 picks the moves for the first N games) showed the
+S9-move warm-up is not it: pure S9-move training gives the best VALUE fit
+(ER 223, and in-region values within 0.04 of S9's) but 4x worse PLAY at the
+seeds (0.122 equity lost per backgame-side choice vs 0.033 for anchored
+self-play) — value accuracy on S9's trajectories does not calibrate the
+off-distribution candidates greedy selection must compare, and the exit
+ordering inverts again. A 15k warm-up then pivot lands exactly where pure
+self-play lands (0.034). The net should make its own moves from game 0.
+
+### Stage 11p — EXPERIMENTAL: phased layout (P3 + containment NNs)
+
+`stage11p` is the trio model plus two more NNs, **22 in all**
+(`NUM_BACKGAME_PAIR_NNS_PHASED`, strategy type `backgame_pair_phased`, the
+`BackgameAwarePairStrategy` constructor flag `phase_containment`):
+
+| Index | NN | Selected when |
+|-------|----|---------------|
+| 17-19 | `bg_deep` / `bg_middle` / `bg_double` | a detected backgame, by category (the trio above) |
+| 20 | `bg_p3` | **early containment** phase: the backgame side still holds >= 2 anchors and is behind, has hit (>= 1 straggler), and the racer has <= 2 off (`backgame_phase()` == `EARLY_CONTAINMENT`) |
+| 21 | `bg_containment` | the **containment rule** below |
+
+`select_nn_idx` tests them in the order containment rule -> category trio ->
+P3 phase -> standard pair NN, so the containment NN wins whenever its rule
+fires. Everything else is Stage 9. Python: `bgbot_cpp.backgame_phase(board)`
+(`"waiting"/"bear_in"/"early_containment"/"late_containment"/"none"`) and
+`bgbot_cpp.containment_category(board)`.
+
+**The containment rule is escaper-centric** (`containment_category` in
+`neural_net.cpp`, mirrored by `scripts/containment_rule.py`, which the tests
+hold the C++ to): the position is a containment game when one side, the
+ESCAPER, has borne off >= 3 checkers (`CONTAINMENT_E_OFF_MIN`) and has 1-3
+stragglers (`CONTAINMENT_STRAGGLERS_MAX`) — checkers on the bar or outside its
+home board with a container checker still ahead of them — and there is
+contact. Nothing is required of the container: no anchors, no particular
+structure, blots allowed. The rule is flip-invariant. Measured footprint:
+99% of the `containment` family folder, 39% of `Positions XG gets wrong`,
+1.3% of the money benchmark, 2.6% of pasko, <= 1.2% of the ten backgame
+folders (their windows sit in the waiting phase; a hit shot there routes to
+P3, 8-21% of their positions, because the racer has <= 2 off). The P3
+phase's single-anchor fallback was tried and rejected (money PR +0.75).
+
+**Blend sentinels.** `BLENDED_PLAYER_BG_IDX` / `BLENDED_OPPONENT_BG_IDX`
+were 21/22, compared with `>= NUM_BACKGAME_PAIR_NNS_HYBRID`; the phased
+layout's slot 21 collided with them, so every batch evaluator treated a
+containment decision as a gated S10 blend and slot 21 was never read (two
+different containment nets scored byte-identically). They are now 1000/1001
+(`BLENDED_SENTINEL_BASE`) and `tests/test_backgame_category.py` asserts a
+containment board evaluated through the phased strategy equals the
+containment NN evaluated directly.
+
+**Data.** `scripts/harvest_containment_positions.py` plays 3,000 two-ply
+stage11 self-play games from the containment seeds (every benchmark decision
+and candidate board, both orientations, excluded) and keeps the rule's
+positions; `scripts/split_containment_targets.py` moves the ones the S9-era
+piles had already rolled into `data/s11-bg-containment-pile-rollout` (9,734)
+and leaves `data/s11-bg-containment-data` (35,266 fresh boards), rolled out
+under S9 play at 1,296 paths / 3-ply into `data/s11-bg-containment-rollout`
+(Fargate Spot, $176 realized). `scripts/extract_general_containment_rows.py`
+adds the rule's rows from the main corpus — 16k of `contact-train-data`
+(1.3%) and 275k of `crashed-train-data` (46%: closeouts and late-hit
+bear-offs), GNUbg targets — as `data/s11-bg-containment-general-rollout`.
+
+**Training** is `scripts/run_s11_containment_sl.py` (GPU SL, 20k epochs @
+alpha 3.1 then 60k @ 1.0, best-holdout-ER checkpointing). The installed net
+is the S9 `prim_race` warm start trained on family rows x4 plus the general
+rows (`--extra-data s11-bg-containment-general-rollout --family-weight 4`).
+The family-only version was the narrow-subset failure this file warns about
+elsewhere: on the money benchmark's 237 containment-routed decisions it
+scored PR 4.62 with 6 blunders against 2.91 / 2 for Stage 9's ordinary nets,
+while ordinary-game containment simply never appeared in its data. The
+widened set restores that slice to 3.03 and improves the family folder too
+(on the then-uncompleted reference, 1P PR 11.05 -> 10.12 against S9's 11.82;
+the completed-reference numbers are in the table below). Warm-starting from
+the S9-initialised deep net (14.59) or fine-tuning the family-only net on the
+widened set (tied on the folder, worse on the money slice and on `Positions
+XG gets wrong`) both lost. The general rows carry GNUbg's targets, so on ordinary-game
+containment the net can at best match `prim_race`; re-rolling a subsample of
+them under S9 is the open lever there.
+
+**Candidate completion.** A folder reference rolled out only the candidates
+the reference player's 2-ply filter kept; the phased model's picks fall
+outside that set far more often than Stage 9's (56% of its containment-folder
+error mass sat on filter-graded picks at 1P, 63% at 3P), which over-charges
+it. The parent repo's `scripts/build_rollout_jobs_containment.py` (both
+references of a family folder, `--category`, `--models`, `--key-suffix`) and
+`scripts/build_rollout_jobs_folders_stage11p.py` force those picks into
+rollout jobs; `scripts/merge_candidate_rollouts.py` splices the results in.
+Read the `PR(RO)` and `filt mass` columns of `score_backgame_pr.py` before
+trusting a headline PR on any of these folders.
+
+**Results (2026-09-03).** Every pick of every model rollout-graded (one 3-3
+decision in `Positions XG gets wrong` excepted — its 3-ply trials run into
+hours-long containment endgames and the batch was abandoned). PR, with
+blunder counts where they matter:
+
+| Benchmark (1P unless noted) | Stage 9 | trio (`stage11`) | `stage11p` |
+|---|---|---|---|
+| containment folder, 3,000 decisions, 1P / 2P / 3P | 10.23 / 10.79 / 6.21 | 9.40 / 10.20 / 5.10 | **6.83 / 4.94 / 2.82** |
+| ... blunders at 3P | 140 | 99 | **40** |
+| containment, S11-play sample (300), 1P / 2P / 3P | 8.76 / 8.58 / 4.21 | 8.50 / 8.72 / 3.04 | **6.16 / 5.47 / 2.13** |
+| Positions XG gets wrong (421), S9-play / S11-play ref | 16.22 / 16.63 | 14.20 / 16.32 | **10.01 / 12.26** |
+| ten backgame folders pooled (10,021), blunders | 4.75 (278) | 3.28 (127) | **2.98 (89)** |
+| money benchmark (17,535) | 2.59 | 2.56 | 2.56 |
+| ... its 237 containment-routed decisions | 2.91 | 2.91 | 3.03 |
+| Paskogammon benchmark (2,556) | 7.70 | 6.85 | **6.52** |
+
+Two things to keep in mind when reading it. Completing the candidates moved
+Stage 9's own containment number from 11.82 to 10.23 — its filter-graded
+picks had been over-charged too — so never compare a completed reference
+with an uncompleted one. And the 2-ply CUBE numbers in it (Stage 9's cube
+2.77 -> 7.23 -> 2.77 across 3P/2P/1P) carried the opponent-owned-cube
+scoring artifact described under "Cube scoring: the opponent-owned-cube
+artifact" below; the checker-play 2P-worse-than-1P shape for Stage 9 and
+the trio is the data-coverage effect the Stage 11s section diagnoses.
+
+### Stage 11s — EXPERIMENTAL: the snake NN (index 22)
+
+`stage11s` is `stage11p` plus a 23rd NN for the **snake**: a far-side prime
+trapping a straggler against a crunched board. `snake_category(board)` —
+mirrored by `scripts/snake_rule.py`, and the same rule as the benchmark's
+`snake` family filter in `scripts/backgame_benchmark.py`, which the tests
+hold all three to — fires when either side holds a run of >=
+`SNAKE_PRIME_MIN_POINTS` (4) consecutive points, each with >= 2 checkers,
+entirely on the opponent's half of the board, the opponent has >= 1
+straggler behind the prime (on the bar, or on any point below the prime's
+lowest point), and >= `SNAKE_MIN_HOME` (10) checkers already in its own home
+board. It is a priming / containment
+structure, not a backgame; it reads as one to Stage 9's plan-pair gate only
+because the holder's points sit in the opponent's home board and the holder
+trails in the race, which is why the trio's double and middle nets serve it
+today at 1-ply PR 200 and 109. The phased strategy accepts 22 or 23 NNs;
+with 23 a snake routes to NN 22 ahead of everything else.
+
+**The region has no data and never occurs in play.** ~100 rule rows in the
+1.8M-row GNUbg corpus, ~36 in the Stage 11 piles, none in the pasko or S9
+backgame piles, and 0 positions in the money and pasko benchmarks and in
+every other folder — so a snake NN carries no regression risk anywhere, and
+everything it learns from has to be generated. Self-play from the benchmark
+seeds cannot generate it: measured 2026-09-03, stage11p (snake PR ~54)
+breaks the prime or runs within a move or two, so 900 games yielded ~2.4
+snake decisions each. `scripts/harvest_snake_positions.py` therefore
+samples the region directly — 5,000 random synthetic snakes (prime length
+and location, spares spread from the far side to home, a crunched opponent
+with 0-5 off and 1-3 stragglers) seed short 2-ply games in which the holder
+prefers structure-keeping moves — and keeps, per decision, the trajectory
+position plus its top-5 candidates and up to 3 region-leaving candidates
+(routing is by the pre-move board, so the snake NN is the one asked to value
+the release moves): 18,557 decisions -> 98,515 distinct boards,
+`data/s11-bg-snake-data` holds 44,000 of them.
+
+**The straggler counts anywhere behind the prime (2026-12-02).** Until then
+the rule counted it only on the bar or in the holder's home board, so a
+trapped checker that stepped into the holder's outer board -- the same game
+-- left the region and routed to the massive net, which disagrees with the
+snake net by ~0.3 equity there (92% of the crunched side's replies in the
+test position did this). Under root routing the search hid the jump, but
+every tree and rollout rooted at such a position, and every move chosen from
+one, used the massive net. Counting the straggler behind the prime, with the
+nets unchanged (S11R2 carrying an interim snake net trained on S11R2-played
+rollouts under the old rule): against GNUbg at 2-ply from the snake seed,
+1,000 one-point matches on the same seeds, 48.8% -> 52.6% (paired +3.8 +-
+0.6), all of it holding the prime (64.7% -> 72.8%; defending unchanged);
+pinned and per-node routing then agree. Retraining the snake net under the
+rule took it to 57.9% (see "S11R2").
+Reach outside the snake piles is tiny (2 of 1,986 massive-folder decisions,
+0 in money / pasko / containment / the ten backgame folders; 158 of 240,173
+massive-region training rows). Rollouts played under the old rule overrate
+the crunched side (test position, full 3-ply-played rollout: +0.23 old rule,
+-0.11 new), so the snake data and references were re-rolled under it.
+
+**Rollout in-trial filter.** N-ply move choices inside rollout trials screen
+at 1-ply with `{2 moves, 0.03}` (`build_rollout_strategies`). Widening it
+everywhere collapses snake rollouts (the per-node search below a broken snake
+exploits the disagreement of nets never trained there); widening it only for
+snake positions is harmless. Not changed.
+
+**Snake rollouts cost ~6x containment ones.** Measured on ten random
+harvested boards at the reference convention (1,296 paths, 3-ply in-trial
+play): 78.6 s each on the 32-thread dev box against ~12 s for containment
+positions, because the holder must bring 15 checkers round before the
+trapped side bears off. 648 paths / 3-ply takes 35.8 s, 1,296 / 2-ply
+22.3 s. The first rollout (run `0d6c74fc8753`) therefore used 648 paths at
+3-ply on the Batch backend — 3-ply in-trial play was kept because Stage 9's
+2-ply play in these regions is markedly worse than its 3-ply (containment
+folder 10.79 vs 6.21), which biases every target, whereas halving the paths
+only widens the target SE from ~0.009 to ~0.013 — for the first 22,000
+boards of the file. `rollout_backgame_positions.py --n-trials / --checker-ply`
+(parent repo) bakes the configuration into the cloud-pickled task function.
+The run realized ~$159 on Batch (64 workers, 9.4 h); the folder's
+candidate-completion pass (2,062 boards at the reference convention) a
+further ~$75 on Fargate.
+
+**Training and results (2026-09-04).** `run_s11_containment_sl.py
+--family-data s11-bg-snake-rollout --out-prefix sl_snake` from the S9
+`prim_race` net: holdout ER 299.6 -> 53.95 in 2.5 minutes (a schedule is
+passes over the data; a 4x schedule plateaus at 53.6 and scores slightly
+worse on the folder, and the trio's deep net as warm start is worse again).
+Installed as `models/sl_s11_bg_snake.weights.best` (replaced on 2026-09-05 by
+the round-2 `sl_snake2_warm` net, below). Snake folder, every pick
+rollout-graded, PR at 1P / 2P / 3P: Stage 9 63.56 / 48.06 / 32.18 (364 /
+286 / 205 blunders); trio 52.45 / 34.72 / 28.49; `stage11s` **15.71 / 35.65 /
+24.35** (141 / 251 / 165). The 1-ply figure is the first real competence any
+Open Sage net has shown in the region. **Why 2-ply scores worse than 1-ply
+— measured 2026-09-04** on the 795 checker decisions (cubeless 1-ply PR
+16.0): two separate effects, one a bug and one not.
+
+1. *A ranking bug in the multi-ply candidate list.* The filter keeps the top
+   five 1-ply candidates within 0.08 and re-scores them at N-ply, and the
+   list was then sorted with the PRUNED candidates still on their 1-ply
+   values. Whenever the deeper search values every survivor below a pruned
+   move's 1-ply number — exactly what happens where N-ply matters most —
+   that move topped the list without ever being evaluated: 312 of the 795
+   cubeless 2-ply picks were such moves, carrying 55 of that level's 68 PR
+   points, against 31 for a faithful 2-ply of the survivors alone. The
+   cubeful wrapper was immune (it re-scores every candidate through the
+   cube-aware N-ply tree), so the benchmark tables never saw it, but the C++
+   `batch_checker_play` overloads — the app's analytics path — promoted only
+   the runner-up in the same way. Both now promote whichever of the top two
+   still carries a 1-ply value until both are full-depth
+   (`_first_stale_top_two` in `analyzer.py`, `stale_top` in `bindings.cpp`).
+   The rollout path always had the right rule (promote #1 until it is
+   rollout-grade); it is now the rule everywhere.
+
+2. *The search walks out of the training distribution.* Against the rollout
+   references the snake net's 2-ply values are BETTER than its 1-ply ones on
+   candidates that keep the snake (RMSE 0.106 vs 0.136, holder on roll) and
+   much WORSE on candidates that release it (0.204 vs 0.151): the leaves
+   below a release are one half-move beyond every position the harvest
+   rolled out, and there no net is any good — the router hands them to the
+   standard nets, whose error on the harvest's own exit rows is RMSE 0.32
+   (bias −0.10), while the snake net fits those same rows at 0.047. A
+   hold-versus-release comparison therefore pits a good estimate against a
+   bad one and the max picks the noise: pick-PR among rollout-graded
+   candidates 16.3 at 1-ply, 27.7 at 2-ply. Routing the whole tree by the
+   ROOT position's net helps only a little (27.8 vs 31.2 at 2-ply) because
+   the snake net has never seen an exit+1 position either. The fix is data,
+   not routing: roll out the opponent's replies to the exit boards (and
+   their replies, for 3-ply) and train the snake net on them, under root
+   routing. It is the containment net's lesson extended to depth — a
+   specialist must cover the neighbourhood the search visits, not only its
+   own region — and the containment folder's 2P-worse-than-1P shape for
+   Stage 9 and the trio is the same effect.
+
+**Round 2 (2026-09-04): root routing, the exit-reply data, and the widened
+containment rule.** Both remedies for effect 2 are implemented; choosing
+between them waits on the candidate-completion rollout of their picks (see
+the table at the end of this section).
+
+*Root routing.* A decision's whole tree is evaluated with the net chosen for
+its ROOT position. `Strategy::root_pin_for(root)` (virtual, -1 = route per
+node) is answered by `BackgameAwarePairStrategy` with `select_nn_idx(root)`
+whenever that index is in `root_pinned_`, which defaults to `{22}` on the
+23-NN layout and to nothing on every other layout, so Stage 9 through
+`stage11p` are untouched; `BearoffStrategy` forwards it. The cubeful engine
+carries the pin in `EvalCtx.pinned_nn`: `eval_groups_pair` (the batched
+interior picks) and `pinned_post_probs` (leaves, dances, forced moves and the
+1-ply entries) evaluate every contact position with the pinned net, while
+races and exact bearoff positions keep their own values. It enters through
+`root_board` on `cubeful_equity_nply_multi` / `cubeful_probs_and_equity_nply`
+(bound as `root_board=`; the analyzer passes the decision's pre-move board)
+and through `cubeless_tree_probs`, which passes its pre-move board;
+`cube_decision_nply_multi` pins from the position itself. The cubeful eval
+cache folds the pin into its fingerprint. Switch it off with
+`set_root_pinned([])` on the strategy (bound on both classes — the analyzer's
+`_strategy_1ply` is the bearoff wrapper) or process-wide with
+`BGSAGE_NO_ROOT_ROUTING=1` in the environment at construction.
+
+Two leaks made the first measurements wrong, and are why
+`tests/test_backgame_category.py::test_root_routing_pins_leaves_and_cache_through_nested_wrappers`
+exists: `pinned_post_probs` unwrapped ONE bearoff layer, but the analyzer
+wraps its strategy in `BearoffStrategy` and the binding wraps that again, so
+every dance and forced-move leaf silently fell back to the board's own
+routing (the pinned 2-ply snake number moved 29.73 -> 37.27 when the widened
+rule below changed where those leaves routed, with the pin verified on every
+root); and the cache fingerprint ignored the pin, so a pinned node could be
+served by an unpinned evaluation of the same board from an earlier call on
+the same thread.
+
+*Exit-reply data.* `scripts/harvest_snake_exit_replies.py` builds
+`data/s11-bg-snake-exit1-data`: for every exit board in the snake harvest the
+opponent's best reply under root routing, plus 4,000 replies picked with
+per-node routing — 25,892 boards, rolled out at 648 paths / 3-ply in-trial
+play (Fargate, 1,000 workers, 62 min, ~$218) into
+`data/s11-bg-snake-exit1-rollout`. `models/s11_diag/sl_snake2_{primrace,warm}.weights.best`
+are the snake recipe on the snake rows plus these (warm = from the installed
+snake net, primrace = from S9 `prim_race`).
+
+*The widened containment rule* — the proposal that a broken snake is a kind
+of containment game, so the containment net should cover the hand-off.
+`containment_category` gains a "crunched" arm: an escaper with fewer than
+`CONTAINMENT_E_OFF_MIN` off still qualifies when it has >=
+`CONTAINMENT_CRUNCHED_HOME_MIN` (10) checkers in its home board and the
+container has >= `CONTAINMENT_CONTAINER_FAR_MIN` (8) checkers with >=
+`CONTAINMENT_CONTAINER_FAR_POINTS_MIN` (3) made points on the escaper's half;
+the straggler and contact conditions are unchanged, and
+`scripts/containment_rule.py` mirrors it. Measured footprint: 92% of the
+snake harvest's exit boards and 92% of the exit replies; 98.2% of the
+containment folder's decisions; money 1.3% -> 1.3%; pasko 2.6% -> 2.9%; the
+ten backgame folders 0.7%; massive 4.6%. (A first draft with the home
+threshold alone claimed 23.5% of the money benchmark; the container clauses
+are what confine it.) Its data: `data/s11-bg-containment-snakeexit-rollout`
+(the 10,078 harvest exit rows and 21,522 exit replies the arm claims, with
+their rollout targets) and `data/s11-bg-containment-general-wide-rollout`
+(301,976 GNUbg rows under the widened rule;
+`extract_general_containment_rows.py <output name>`).
+`models/s11_diag/sl_cont2_{warm,primrace}.weights.best` train the containment
+recipe (family x4) on those plus the original family rows.
+
+*Results on completed references (2026-09-04 evening).* Two completion
+passes rolled out every pick of every configuration below — the three snake
+nets' root-routed picks (709 boards) and the two containment candidates'
+per-node picks on the containment and snake folders (569 boards); ~$30 and
+~$50 realized on Fargate against $169 estimates each, because single-board
+completion tasks finish in minutes rather than the estimator's twenty — so
+every number here is rollout-graded. PR at 1P / 2P / 3P, S9-play reference
+first, S11-play twin second:
+
+| Configuration (`stage11s`) | snake, S9-play | snake, S11-play twin |
+|---|---|---|
+| root routing, round-1 snake net | 16.75 / 17.34 / 25.22 | 18.79 / 18.66 / 15.15 |
+| root routing, `sl_snake2_primrace` | 16.37 / 17.67 / 25.11 | 19.60 / 19.87 / 15.35 |
+| root routing, `sl_snake2_warm` (**installed 2026-09-05**) | 15.13 / 16.80 / 24.20 | 17.58 / 19.61 / 15.05 |
+| per-node, widened rule, old containment net | 16.75 / 46.35 / 39.18 | 18.79 / 45.00 / 29.69 |
+| per-node, widened rule, `sl_cont2_warm` | 16.75 / 15.68 / 23.99 | 18.79 / 18.64 / 14.17 |
+| per-node, widened rule, `sl_cont2_primrace` | 16.75 / 15.10 / 23.57 | 18.79 / 18.18 / 14.23 |
+| per-node, widened rule, `sl_cont2_primrace` + `sl_snake2_warm` | 15.13 / 15.95 / 23.71 | 17.58 / 18.32 / 15.77 |
+
+What the table says. (1) The 2-ply anomaly is gone under either remedy:
+1-ply and 2-ply are level, and per-node routing collapses to ~45 only while
+the exits reach a containment net that has never seen one. (2) The two
+references disagree about 3-ply in opposite directions — the worst level
+under S9-play rollouts, the best under S11-play ones — and the split sits
+in the values a weak trial player distorts most, the release-versus-hold
+checker picks and the cube (cube PR 13-15 against 6-9 at 3-ply). Stage 9
+plays these positions at PR 63, so its rollouts are the shakier reference,
+but neither is authoritative; a reference rolled out under `stage11s` play,
+or an XG pass, would arbitrate. (3) `sl_snake2_warm` is the best snake net
+at 1-ply on both references. (4) The widened rule's retrained containment
+nets are the stronger snake mechanism at 2-ply and 3-ply, by about 1 PR.
+
+Where the widened rule costs something. A control run (the arm disabled,
+same completed references) reproduces the widened-rule containment-folder
+numbers to the decimal — 6.72 / 5.67 / 3.62 on the S9-play reference and
+6.16 / 5.47 / 2.13 on the twin for the installed net — so the rule itself
+changes nothing there. (Those differ from the Stage 11p table above because
+this folder's reference was completed further today: every model's headline
+moves whenever a reference is completed, so the earlier table is stale on
+the reference now on disk and needs rescoring before it is quoted again.)
+The cost is on the money benchmark's containment slice, split at 1-ply by
+whether the OLD rule already claimed the decision: on the 237 old-rule
+decisions the installed net scores 3.03 (4 blunders) but `sl_cont2_warm`
+4.27 (7) and `sl_cont2_primrace` 3.94 (7) — retraining on family x4 + the
+snake exits + the wide general rows diluted ordinary-game containment —
+while on the 8 decisions the arm adds, the old net scores 22.77 (3
+blunders) and the retrained ones 8.5-9.4 (1). Both candidates therefore
+regress a slice of ordinary games by about 1 PR. The widened rule is the
+better snake mechanism only once a containment net exists that also keeps
+the old slice at 3.03, which is a training question (weight the
+crunched-arm rows as their own family, or give them their own slot) rather
+than a routing one.
+
+*Shipped (2026-09-05).* Root routing, with `sl_snake2_warm` installed as
+`models/sl_s11_bg_snake.weights.best` (the round-1 net it replaced is the
+first row of the table). The widened containment rule is NOT in the code:
+its crunched arm was removed again, because with the old containment net it
+costs the money slice 3.03 -> 3.67 and with either retrained net 3.03 -> ~4.
+The definition, footprint and numbers above are the record of that
+experiment; its data (`data/s11-bg-containment-general-wide-rollout`,
+`data/s11-bg-containment-snakeexit-rollout`) and the `sl_cont2_*` candidates
+stay on disk, untracked. The two mechanisms are compatible — root routing
+acts only on decisions whose ROOT is a snake, the arm on everything else it
+claims (a broken snake's later decisions, which no folder measures) — so the
+arm is worth re-adding once a containment net exists that keeps the old
+money slice at 3.03.
+
+### Stage 11m — EXPERIMENTAL: the massive-backgame NN (index 23)
+
+`stage11m` is `stage11s` plus a 24th NN for the benchmark's **massive
+backgame** family: a holder behind in the race with >= `MASSIVE_ALT_ANCHORS`
+(3) anchors in the opponent's home board, or >= `MASSIVE_MIN_ANCHORS` (2)
+anchors and >= `MASSIVE_BACK_MIN` (7) checkers back (opponent's home board
+plus the bar), that is neither a containment game nor a snake.
+`massive_category(board)` in `neural_net.cpp` mirrors the family filter in
+`scripts/backgame_benchmark.py` (`_massive`), which `tests/test_backgame_category.py`
+holds it to on the folder references; the phased strategy accepts 22, 23 or
+24 NNs and routes snake (22) -> containment (21) -> massive (23) -> trio ->
+P3 -> standard. One known difference: the benchmark's own `_containment`
+filter is older than the engine's containment rule and disagrees with it on
+21 of 7,400 folder boards, which the engine therefore routes to the
+containment net while the folder lists them as massive; the test tolerates
+that, the benchmark filter is what needs aligning.
+
+**The region was never short of data** — unlike the snake, massive backgames
+are 62% of the deep category's rollout pile, 38% of the middle's and 17% of
+the double's — so the question was whether a net trained on "massiveness"
+across the categories beats the category trio, which serves those decisions
+today (a massive-folder root goes to the deep net 51% of the time, the
+middle net 22%, P3 20%, the double net 7%). `data/s11-bg-massive-rollout`
+(240,173 region rows from the three train piles) and
+`data/s11-bg-massive-nbhd-rollout` (their 385,501 non-massive rows plus the
+three exit piles) — both built by `scripts/build_massive_data.py` and, like
+the category piles they come from, not tracked — feed the containment recipe (`run_s11_containment_sl.py`,
+family x4); warm starts from the deep net and from the P3 net converge to
+the same net (1-ply ER on the benchmark piles' massive rows 26.59 / 26.55
+against the routed trio's 27.38 — deep-category rows 25.6 vs 26.1, middle
+27.6 vs 28.7, double 31.6 vs 35.0 — and 30.0 vs 25.9 on the non-massive
+neighbourhood), so the data decides and the warm start does not. The
+deep-warm net is installed as `models/sl_s11_bg_massive.weights.best`.
+
+**Root routing is OFF for this net** (`root_pinned_` stays `{22}` on the 24-NN
+layout): it values the non-massive positions below a massive root worse than
+per-node routing does, and pinning it bought nothing on the folder (2-ply
+pinned 6.25 / 4.94 vs per-node 6.14 / 4.84; 3-ply 4.34 / 2.94 vs 4.48 / 3.07,
+S9-play reference / S11-play twin). The lesson is the snake's in reverse: a
+specialist whose neighbourhood is already well served by the nets it would
+displace should route per node.
+
+**Results (2026-09-05).** The massive folder's references were completed
+twice: first for Stage 9's and the previous layout's picks (run
+f364980e6a9b, 508 of 512 positions pooled), then for the massive net's own
+(run 2b0459a83c9e, 106 of 110; both tails abandoned once they were retrying
+three-hour task timeouts on a handful of positions). That moved the previous
+layout from the 7.28 the page still quotes to 6.30 at 1-ply and Stage 9 from
+9.43 to 9.78. PR at 1P / 2P / 3P on the final references, S9-play reference
+| S11-play twin, every pick rollout-graded, blunders in the second row:
+
+| Model | massive folder |
+|---|---|
+| Stage 9 | 9.78 / 9.38 / 6.18 \| 9.94 / 8.11 / 4.89 |
+| previous layout (23 NNs, `stage11s`) | 6.30 / 5.89 / 4.06 \| 6.66 / 4.78 / 2.83 |
+| ... blunders | 85 / 76 / 33 \| 86 / 63 / 29 |
+| with the massive net (24 NNs), per-node | 5.39 / 5.77 / 4.14 \| 5.96 / 4.71 / 2.95 |
+| ... blunders | 63 / 75 / 41 \| 83 / 64 / 29 |
+
+(The cube part of every 2-ply and 3-ply figure here was inflated by the
+opponent-owned-cube artifact below until 2026-09-06; the rescored table is
+in that section.) So: clearly better at 1-ply, slightly better at 2-ply,
+level at 3-ply, and on the ordinary-game slice a gain rather than a regression — the money
+benchmark's 52 massive-rule decisions score 3.73 with no blunders against
+the previous layout's 5.89 and Stage 9's 5.47 — while the ten backgame
+folders, where the rule claims up to 18% of a folder, pool to 2.98 at 1-ply
+with it, the same as without. A small, clean win at the leaves that the
+search does not amplify.
+
+### Cube scoring: the opponent-owned-cube artifact (found and fixed 2026-09-06)
+
+On the massive and containment folders the CUBE part of the PR was two to
+three times higher at 2-ply than at 1-ply or 3-ply, for Stage 9 and Stage
+11 alike. A nine-agent investigation (four independent angles, three
+adversarial verifications) found no 2-ply defect; it was a scoring artifact
+with three links:
+
+* `backgame_benchmark.py` started recording every SEED as a cube decision on
+  2026-09-04 without the ownership filter it applies to in-play decisions,
+  so 20 massive and 14 containment records (none in the S11-play twins,
+  rolled out two days earlier, and none on the snake folder) had the
+  OPPONENT owning the cube — no decision for the player at all.
+* the parent repo's rollout aggregator re-derived `should_double` from the
+  pooled ND/DT with no ownership test, and for an opponent-owned cube the
+  "DT branch" is the same game at doubled stakes, so DT = 2 x ND and the
+  record graded as a Double whenever ND > 0;
+* `score_backgame_pr.py` then charged any engine answering No Double the
+  full ND. The 1-ply money cube path (`cube_decision_1ply_money`) had no
+  `can_double` gate, "doubled", and was charged nothing; every N-ply path
+  gates, answered No Double, and was charged exactly ND per record — 6.05
+  equity on massive (8.45 cube-PR points, ~1.4 points of folder PR) and
+  5.40 on containment (3.15 and ~0.8), identically at 2-ply and 3-ply. So
+  the 1-ply cube numbers were flattered and the 3-ply ones as distorted as
+  the 2-ply ones.
+
+Fixed in four places: the scorer skips opponent-owned cube records (and
+reports the count), the aggregator writes No Double flags for them (the
+existing references' flags were rewritten in place — 31 records, ND/DT/DP
+untouched), the generator applies the in-play ownership filter to seeds,
+and `cube_decision_1ply_money` gates on `can_double` like the match path
+(every rollout call to it already sat behind a `can_double` guard, so no
+rollout changes; `cube_points.py` only consults a side's `should_double`
+when that side can double).
+
+**What remains after the fix is real, general and not a tree defect**: 2-ply
+is no better than 1-ply on cube decisions and 3-ply is about three times
+better — on the money benchmark cube PR runs 3.24 / 2.91 / 0.61 / 0.50 at
+1 to 4 ply. The 1-ply Janowski leaf, with cube life fixed at
+`cube_efficiency`'s 0.68 for contact, under-values the centred-cube No
+Double for the side holding the initiative, so 1-ply and 2-ply both
+over-double; a 2-ply cube tree adds only the opponent's cube node, and the
+player's own next cube node first appears at 3-ply, which is the repair. A
+Python replica reproduces the 2-ply tree bit-exactly, Jacoby is not the
+cause, and a uniform cube life of 0.85 fixes 2-ply (massive 6.50 -> 1.68,
+money 2.91 -> 1.87) while regressing 1-ply and 3-ply on the money
+benchmark — so the real fix is a family- and ply-dependent cube life, the
+ML implied-cube-life index `cube_efficiency` already reserves a slot for.
+Until then, treat 2-ply cube decisions as 1-ply quality wherever a level
+is chosen for cube hints or PR grading. Side findings, not fixed: the
+reference pipeline double-applies the beaver on opponent-owned records
+(harmless to PR); the S9-play snake reference's cube values are
+trial-player distorted (its 3-ply cube PR is worst, the twin's best); and
+checker play routes a candidate's net from the pre-move board while the
+cube tree routes from the candidate board.
+
+**Rescored with the artifact removed (2026-09-06)** — the completed
+references as they stand, opponent-owned cube records skipped (20 on massive, 14 on containment). PR at 1P / 2P / 3P,
+with the cube part alone in the second column:
+
+| Model, folder | PR | cube PR | blunders |
+|---|---|---|---|
+| Stage 9, massive backgame | 9.93 / 8.08 / 4.86 | 8.84 / 7.15 / 2.54 | 158 / 133 / 57 |
+| previous layout (23 NNs), massive backgame | 6.32 / 4.51 / 2.66 | 6.74 / 6.67 / 1.74 | 84 / 60 / 17 |
+| Stage 11 (24 NNs), massive backgame | 5.44 / 4.38 / 2.74 | 6.74 / 6.50 / 2.04 | 63 / 59 / 25 |
+| Stage 9, containment | 10.10 / 10.53 / 6.16 | 5.93 / 6.50 / 2.85 | 257 / 266 / 144 |
+| Stage 11 (24 NNs), containment | 6.77 / 4.88 / 2.82 | 5.95 / 6.39 / 2.02 | 150 / 83 / 40 |
+
+Cube PR is now monotone in ply on both folders, as it always was on the
+S11-play twins.
+
+### S11R2 (`stage11r`) — the second training iteration (production until S11R3)
+
+`stage11` is S11R1: its seven specialists learned from rollouts that Stage 9
+(and GNUbg) played. `stage11r` (S11R2) keeps the 24-NN layout and routing and
+replaces all seven (`models/sl_s11r_bg_*.weights.best`). Six were retrained
+on rollouts Stage 11 played (5,184 paths, 3-ply then 2-ply, never 1-ply: the
+`s11v2` piles, not tracked), each by its installed net's own recipe.
+
+The snake net was retrained once more, after the rule change above, on
+rollouts S11R2 played under the new rule: 79,010 boards (the earlier snake
+and exit-reply boards, 20,000 newly harvested by
+`harvest_snake_positions.py --model stage11r --out s11-bg-snakeb-data`, and
+their 11,118 exit replies, `harvest_snake_exit_replies.py --data
+s11-bg-snakeb-data --out s11-bg-snakeb-exit1-data`), rolled out with S11R2
+playing at 5,184 paths, 3-ply for three half-moves then 2-ply, move 1 at full
+ply, into `data/s11-bg-snake-broad-rollout` (42,000 snake rows) and
+`data/s11-bg-snake-exit1-broad-rollout` (37,010). Same two-round recipe as
+before (`run_s11_containment_sl.py`: S9 `prim_race` -> snake rows, then
+warm -> snake + exit rows); holdout ER 44.80.
+
+Its benchmark is the `snake broad` reference (`backgame_ref_positions/
+benchmark/snake broad rollout.jsonl`, category `snake broad`): the old
+folder's 1,073 decisions plus 500 from the region the new rule added (at
+most 3 per game), 1,573 in all, played by S11R2 with its previous snake net
+under the new rule, every scored pick rollout-graded (1,435 graded
+decisions). PR 1P / 2P / 3P / 1T / 2T:
+
+| S11R2 configuration | snake broad |
+|---|---|
+| previous snake net, old rule | 25.14 / 20.91 / 13.13 / 17.81 / 13.06 |
+| previous snake net, new rule | 19.55 / 18.56 / 14.48 / 12.33 / 6.45 |
+| retrained snake net, new rule (**installed**) | 14.16 / 13.90 / 11.64 / 8.65 / 6.59 |
+| ... paired vs the row above | -5.39 / -4.66 / -2.84 / -3.68 / +0.13 (SE 0.4-0.9) |
+
+Against GNUbg at 2-ply from the snake seed (1,000 luck-adjusted one-point
+matches, the player rolling 6-2, seats alternating, the same seeds as the
+runs in the rule paragraph above): **57.9%** [56.7, 59.1], against 48.8% for
+S11R2 with the interim snake net under the old rule and 52.6% under the new
+one; holding the prime 83.1% (64.7%, 72.8%), defending 32.7% throughout.
+
+The test position is not settled. The retrained net values the crunched side
+at -0.05 to -0.12 cubeless statically (its targets), while a full rollout in
+which it plays both sides (5,184 paths, 3-ply) gives -0.43: it holds the
+prime better than the net whose play produced its targets. Another re-roll
+and retrain round would move the targets further.
+
+### Retraining net 05 (att_race) on Sage-played rollouts
+
+Head to head against XG 1-ply, net 05 (`sl_s9_att_race`, unchanged since Stage 8) is
+S11R2's worst net by 2-4x, with and without the cube. The retraining data is committed:
+100k in-filter positions from cubeless S11R2 1P self-play (`data/s11-att-race-rollout`),
+40k continuation positions (`-cont-rollout`), a disjoint 20k benchmark
+(`-benchmark-rollout`, never train on it) and the GNUbg corpus's net-05 slice as an
+optional guard (`-general-rollout`), all but the guard rolled out with S11R2 playing.
+**`ATT_RACE_RETRAIN.md` is the hand-off**: how the data was made, S11R2's baseline on
+the benchmark (`scripts/score_att_race_benchmark.py`), the two training rounds on a CUDA
+machine, and how to evaluate and install a winner. Both rounds are done: round 2's net
+is in **`stage11r3`** (S11R3: S11R2 with net 05 replaced; benchmark
+1-ply ER 29.89 -> 21.80), the production model from 2026-12-08 until Stage 12
+replaced it on 2026-12-09. S11R3 collects every retrained net: the next ones go into
+its `overrides` too, not into new models.
+
+### Retraining net 00 (purerace) on Sage-played rollouts
+
+Net 00 (`sl_s9_purerace`, the Stage 6 net: 100 hidden, 196 Tesauro inputs, GNUbg race
+targets) is the next net by head-to-head loss against XG 1-ply. The retraining data is
+committed: 250k pure-race candidates from cubeless S11R2 1P self-play
+(`data/s11-purerace-rollout`, weighted to long races), a disjoint 20k benchmark
+(`-benchmark-rollout`) and a 20% sample of the GNUbg race corpus as a guard
+(`-general-rollout`), the first two rolled out with S11R2 playing.
+**`PURERACE_RETRAIN.md` is the hand-off** (baseline from
+`scripts/score_purerace_benchmark.py`, training commands; the trainer needs
+`--n-hidden 100 --n-inputs 196` for this net). Done: the 100-hidden net retrained on
+the new rows alone (no GNUbg rows) is in `stage11r3`'s `overrides` beside net 05's
+(benchmark 1-ply ER 12.67 -> 9.29, decision loss 0.89 -> 0.82); results and the
+200-hidden alternative are in the hand-off's last section.
+
+## Stage 12 (S12) — HybridNNUE-Funnel (production 2026-12-09 to 2026-12-12)
+
+`stage12` replaced S11R3's 21 sigmoid nets with two HybridNNUE-Funnel files:
+`sl_s12_purerace.hnfl` and the dual-stem `sl_s12_contact_20h.hnfl` (13 standard
+contact heads plus 14 backgame specialist heads), strategy type `hybrid_funnel`,
+with the distilled `branch_net` cube vig as its default. The architecture is in the
+registry comment in `weights.py`; how it was built and measured is in
+`experiments/nn_arch/REPORT.md` §8. It was superseded by Stage 13 and stays in the
+registry for comparison.
+
+## Stage 13 (S13) — the direct cubeful engine (THE production model)
+
+**`stage13` has been the production model since 2026-12-12** (`PRODUCTION_MODEL`
+in `python/bgsage/weights.py`; promoted in `c69a3df`). Everything that does not
+name a model — `BgBotAnalyzer`, the batch APIs, `WeightConfig.default()` and the
+`--model` default of scripts using `WeightConfig.add_model_arg` — runs Stage 13.
+
+Unlike every earlier stage it does not predict five cubeless probabilities and add a
+cube vig: it values cubeful equity directly, and reports a 78-way distribution over
+how the game settles (cube level 1..32+, final owner, pass vs bearoff, single /
+gammon / backgammon; `CubefulOutcomes`). One file, `models/sl_s13_cubeful.dcfn`
+(DCFN v6.3, ~22.9 MB): standard contact and pure-race NNUE stems, role-asymmetric
+deep-backgame checker stems and separate deep-backgame cube stems, an INT8 AVX-VNNI
+path, and a masked cubeless head; no bearoff database at runtime. The registry
+comment in `weights.py` lists the stems.
+
+What changes for a caller:
+
+- `cube_vig` must be `None` or `"direct"`; `"branch_net"`, `"ridge"` and
+  `"janowski"` (the S11 / Stage 12 options, `CUBE_VIG.md`) are rejected.
+- `cubeful=False` is not supported.
+- The S11 routing described in the Stage 11 sections and `MULTI-PLY.md` (snake ->
+  containment -> massive -> trio -> P3 -> pair NN) is not Stage 13's; its regimes
+  and routing live in `cpp/include/bgbot/direct_cubeful.h`.
+
+Where to read more:
+
+- Python interface and outcome analytics: `python/bgsage/direct_cubeful.py`.
+- Rollouts and recorded rollouts: `ROLLOUT.md`, "Stage 13".
+- Backgame filtering and search-horizon cube valuation:
+  `experiments/s13_horizon/README.md`; known biases:
+  `experiments/s13_backgame_gap/README.md`, `experiments/s13_race_consistency/README.md`.
+- Training and design history: `experiments/cubeful_net/`.
+- Tests: `tests/test_stage13.py`.
+- The money, 5-point match and Paskogammon benchmarks and the thirteen
+  backgame/containment folders were re-referenced on Stage 13-played rollouts on
+  2026-12-14 (`456d3bf`); scores against the older references are not comparable.
 
 ## Glossary
 

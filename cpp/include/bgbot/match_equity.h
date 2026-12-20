@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 Mark Higgins
 #pragma once
 
@@ -49,6 +49,11 @@ extern const std::array<float, MAX_MATCH_LENGTH> MET_POST_CRAWFORD;
 // and someone is still 1-away. The pre-Crawford table (MET_PRE) has correct
 // values for 1-away positions before Crawford occurs.
 float get_met(int away1, int away2, bool is_post_crawford = false);
+
+// Toggle analytic Probit/geometric MET continuation for match lengths > 25-away
+// (vs legacy table clamping at MAX_MATCH_LENGTH = 25). Default: true.
+void set_analytic_long_met(bool enabled);
+bool get_analytic_long_met();
 
 // MWC after nPoints are scored.
 // player_wins=true: player wins nPoints (player's away decreases).

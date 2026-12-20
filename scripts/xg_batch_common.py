@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MPL-2.0
 # Copyright (C) 2026 Mark Higgins
 """Shared plumbing for the XG Batch Rollout pipeline (mark + harvest scripts).
 
@@ -70,16 +70,19 @@ class BenchmarkPaths:
         return self.xg_base_dir / self.base_pattern.format(seed=seed)
 
     def xg_level_file(self, level: str, seed: int) -> Path:
-        """Batch-analyze .xg file for an XG level ('roller'/'rollerplus'/'rollerpp').
+        """Batch-analyze .xg file for an XG level ('ply1'/'ply2'/'ply3'/'ply4'/'roller'/'rollerplus'/'rollerpp').
 
         Money: xg/seed_<N>_{roller,p,pp}.xg. Match: xg_snapshots/{roller,roller_p,
         roller_pp}/match_seed_<N>.xg. 'rollerpp' is the mark base file.
         """
         if self.is_match:
-            sub = {"roller": "roller", "rollerplus": "roller_p",
-                   "rollerpp": "roller_pp"}[level]
+            sub = {"ply1": "ply1", "ply2": "ply2", "ply3": "ply3", "ply4": "ply4", "roller": "roller",
+                   "rollerplus": "roller_p", "rollerpp": "roller_pp"}[level]
             return self.xg_base_dir.parent / sub / f"match_seed_{seed}.xg"
-        suf = {"roller": "_roller", "rollerplus": "_p", "rollerpp": "_pp"}[level]
+        # Money: the plain seed_<N>.xg is the 4-ply batch (XG re-analyses a file
+        # in place, so the 3-ply batch was kept as a _3p copy).
+        suf = {"ply1": "_1p", "ply2": "_2p", "ply3": "_3p", "ply4": "", "roller": "_roller",
+               "rollerplus": "_p", "rollerpp": "_pp"}[level]
         return self.xg_base_dir / f"seed_{seed}{suf}.xg"
 
     def staged_file(self, batch_set: str, seed: int) -> Path:
@@ -324,8 +327,15 @@ def xg_level_picks(paths: BenchmarkPaths, level: str, seed: int,
         if d["kind"] == "checker":
             rec = xg_file.parse_move_record(tx, off)
             if rec["moves"]:
-                best = max(rec["moves"], key=lambda m: m["eval"][6])
-                out[d["key"]] = {"checker": tuple(best["board"])}
+                # XG stores its candidates already ranked, so moves[0] IS its
+                # pick. Do not take the argmax of the stored equities: XG
+                # evaluates its leading candidates deeply and the tail shallowly
+                # (94.8% of move records carry mixed eval levels), so a 1-ply
+                # tail candidate can carry a bigger number than the 3-ply best.
+                # Over 7129 records in data/money_benchmark/xg the argmax picks
+                # a different move 3.1% of the time -- always one XG evaluated
+                # less deeply and would never actually play.
+                out[d["key"]] = {"checker": tuple(rec["moves"][0]["board"])}
         else:
             rec = xg_file.parse_cube_record(tx, off)
             out[d["key"]] = {"cube": (rec["flag_double"] > 0,

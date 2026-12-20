@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 Mark Higgins
 #include "bgbot/multipy.h"
 #include "bgbot/bearoff.h"
@@ -15,6 +15,8 @@
 #include <array>
 #include <condition_variable>
 #include <deque>
+#include <exception>
+#include <memory>
 #include <mutex>
 
 #ifdef _WIN32
@@ -136,6 +138,61 @@ public:
         }
     }
 
+    // A nested caller must never wait for an idle pool thread. It claims work
+    // alongside the helpers and waits only for items another thread has taken.
+    void cooperative_for(int n_items, int n_workers, std::function<void(int)> fn) const {
+        if (n_items <= 1 || n_workers <= 1) {
+            for (int i = 0; i < n_items; ++i) fn(i);
+            return;
+        }
+        struct Job {
+            explicit Job(std::function<void(int)> task) : evaluate(std::move(task)) {}
+            std::function<void(int)> evaluate;
+            std::atomic<int> next{0};
+            std::mutex mutex;
+            std::condition_variable done;
+            int completed = 0;
+            std::exception_ptr error;
+        };
+        auto job = std::make_shared<Job>(std::move(fn));
+        auto claim = [job, n_items] {
+            int completed = 0;
+            std::exception_ptr error;
+            for (int i = job->next.fetch_add(1, std::memory_order_relaxed); i < n_items;
+                 i = job->next.fetch_add(1, std::memory_order_relaxed)) {
+                try {
+                    job->evaluate(i);
+                } catch (...) {
+                    if (!error) error = std::current_exception();
+                }
+                ++completed;
+            }
+            if (!completed) return;
+            std::lock_guard lock(job->mutex);
+            if (error && !job->error) job->error = error;
+            job->completed += completed;
+            if (job->completed == n_items) job->done.notify_one();
+        };
+
+        // If submission fails after a helper starts, we still have to drain
+        // the job before releasing the evaluation's captured buffers.
+        std::exception_ptr submission_error;
+        try {
+            const int workers = std::min(n_workers, n_items);
+            for (int t = 1; t < workers; ++t) enqueue(claim);
+        } catch (...) {
+            submission_error = std::current_exception();
+        }
+        claim();
+        std::unique_lock lock(job->mutex);
+        job->done.wait(lock, [&] { return job->completed == n_items; });
+        // Late helpers own only this drained job. Release the caller's
+        // captures now, before its stack and roll-result storage go away.
+        job->evaluate = nullptr;
+        if (submission_error) std::rethrow_exception(submission_error);
+        if (job->error) std::rethrow_exception(job->error);
+    }
+
     // Dispatch n_workers copies of fn() — caller runs one, pool runs the rest.
     // Each worker runs the same function; callers use shared atomics for
     // work-stealing coordination.
@@ -236,6 +293,10 @@ void multipy_parallel_for(int n_items, int n_threads,
 
 void multipy_parallel_run(int n_workers, const std::function<void()>& fn) {
     get_multipy_executor().parallel_run(n_workers, fn);
+}
+
+void multipy_cooperative_for(int n_items, int n_workers, std::function<void(int)> fn) {
+    get_multipy_executor().cooperative_for(n_items, n_workers, std::move(fn));
 }
 
 // ======================== Static Members ========================
@@ -429,51 +490,6 @@ int MultiPlyStrategy::parallel_thread_count(int plies) const {
 //     convention scores better on the benchmark ER). `pre_move_board` still
 //     drives the 1-ply base case.
 
-// Cubeless N-ply evaluation through the cubeful evaluation engine
-// (cube_eval.cpp): a single dead cube (cube_value=1, max_cube_value=1)
-// makes cl2cf bypass Janowski everywhere and interior picks reduce to
-// cubeless 1-ply equity, so the tree is exactly a cubeless N-ply
-// evaluation of flip(board); its accumulated probs, inverted, are the
-// post-move probs of `board`'s mover. Mirrors the dead-cube paths the
-// rollout trial loop uses for cubeless move selection and truncation.
-std::array<float, NUM_OUTPUTS> MultiPlyStrategy::cubeless_tree_probs(
-    const Board& board, const Board& pre_move_board,
-    int plies, int n_threads, bool deep_prefilter) const
-{
-    // Exact-DB short-circuit and 1-ply base case mirror the recursion's.
-    if (bearoff_db_ && bearoff_db_->is_bearoff(board)) {
-        auto probs = bearoff_db_->lookup_probs(board, /*post_move=*/true);
-        clamp_probs_to_board(probs, board);
-        return probs;
-    }
-    if (plies <= 1) {
-        auto probs = base_->evaluate_probs(board, pre_move_board);
-        clamp_probs_to_board(probs, board);
-        return probs;
-    }
-    GameResult result = check_game_over(board);
-    if (result != GameResult::NOT_OVER) {
-        return terminal_probs(result);
-    }
-
-    static const CubeInfo dead = [] {
-        CubeInfo c;
-        c.cube_value = 1;
-        c.max_cube_value = 1;
-        return c;
-    }();
-    float cf_unused;
-    std::array<float, NUM_OUTPUTS> tree_probs{};
-    cubeful_equity_nply_multi(
-        flip(board), &dead, 1, *base_, plies, &cf_unused,
-        MoveFilters::TINY, n_threads,
-        move_prefilter_ ? move_prefilter_.get() : nullptr,
-        /*fTop=*/false, &tree_probs, deep_prefilter);
-    auto probs = invert_probs(tree_probs);
-    clamp_probs_to_board(probs, board);
-    return probs;
-}
-
 std::array<float, NUM_OUTPUTS> MultiPlyStrategy::evaluate_probs_nply(
     const Board& board, const Board& pre_move_board, int plies) const
 {
@@ -482,7 +498,7 @@ std::array<float, NUM_OUTPUTS> MultiPlyStrategy::evaluate_probs_nply(
         // the standalone cubeful entry points. BMI rescoring below uses the
         // deep prune (its band-level shifts were validated on the checker
         // benchmark and the benchmark ER).
-        int n_threads = (parallel_evaluate_ && plies == n_plies_ && plies > 2)
+        int n_threads = (parallel_evaluate_ && plies == n_plies_ && plies >= 2)
             ? parallel_thread_count(plies) : 1;
         return cubeless_tree_probs(board, pre_move_board, plies, n_threads,
                                    /*deep_prefilter=*/false);
@@ -927,7 +943,7 @@ int MultiPlyStrategy::best_move_index_impl(
 //      (one call per survivor; shares its NN tree across all cube states).
 //      For each cube state, return the survivor with the highest cubeful equity.
 //
-// cube_x is used at the 1-ply filter (passed to cl2cf). At N-ply leaves,
+// cube_x is used at the 1-ply filter for both cube actions. At N-ply leaves,
 // cubeful_equity_nply_multi computes its own per-leaf cube efficiency.
 
 void MultiPlyStrategy::best_move_index_cubeful_multi(
@@ -938,6 +954,20 @@ void MultiPlyStrategy::best_move_index_cubeful_multi(
     float cube_x,
     int* out_indices) const
 {
+    best_move_index_cubeful_multi_scored(candidates, pre_move_board, cubes, n_cubes,
+                                         cube_x, out_indices, nullptr);
+}
+
+void MultiPlyStrategy::best_move_index_cubeful_multi_scored(
+    const std::vector<Board>& candidates,
+    const Board& pre_move_board,
+    const CubeInfo* cubes,
+    int n_cubes,
+    float cube_x,
+    int* out_indices,
+    std::vector<ScoredCandidate>* scores) const
+{
+    if (scores) scores->clear();
     const int n = static_cast<int>(candidates.size());
     if (n == 0) return;
     if (n_cubes <= 0) return;
@@ -947,7 +977,7 @@ void MultiPlyStrategy::best_move_index_cubeful_multi(
     }
 
     // 1-ply shortcut: delegate to base strategy's cubeful selection (it knows
-    // how to batch evaluate + apply cl2cf per cube).
+    // how to score each endpoint under each cube).
     if (n_plies_ == 1) {
         base_->best_move_index_cubeful_multi(candidates, pre_move_board,
                                               cubes, n_cubes, cube_x, out_indices);
@@ -967,7 +997,7 @@ void MultiPlyStrategy::best_move_index_cubeful_multi(
     // correctness bug at extreme match scores.
     //
     // We compute 1-ply probs once per candidate, then for each cube state
-    // apply cl2cf and union the top max_moves within threshold into the
+    // score the opponent's cube decision and union the top max_moves within threshold into the
     // survivor set. Each cube's cubeful-1-ply best is guaranteed in the
     // set that reaches the N-ply rescore.
     //
@@ -985,6 +1015,28 @@ void MultiPlyStrategy::best_move_index_cubeful_multi(
         clamp_probs_to_board(probs_per[i], candidates[i]);
     }
 
+    // Optional score output (recorded rollouts). Every candidate starts with
+    // its 1-ply screen value for cubes[0]; full-depth survivors are
+    // overwritten below. Money values are equity per current cube. Match
+    // values are the mover's MWC.
+    auto exact_board = [&](const Board& b) {
+        return check_game_over(b) != GameResult::NOT_OVER ||
+               (bearoff_db_ && bearoff_db_->is_bearoff(b));
+    };
+    if (scores) {
+        scores->resize(n);
+        for (int i = 0; i < n; ++i) {
+            ScoredCandidate& s = (*scores)[i];
+            const CubeInfo& cube = cubes[0];
+            const float cf = evaluate_checker_vig_1ply(candidates[i], probs_per[i], cube, *filter_s, cube_x);
+            s.probs = probs_per[i];
+            s.value = cube.is_money() ? cf : eq2mwc(cf, cube.match.away1, cube.match.away2,
+                                                    cube.cube_value, cube.match.is_crawford);
+            s.ply = exact_board(candidates[i]) ? 255 : 1;
+            s.survivor = false;
+        }
+    }
+
     // First filter step from the chain (always ply=1 in the current default
     // chains). Use its max_moves and threshold for the cubeful filter.
     const MoveFilterStep& first_step = filter_chain_[0];
@@ -999,13 +1051,26 @@ void MultiPlyStrategy::best_move_index_cubeful_multi(
         for (int c = 0; c < n_cubes; ++c) {
             cube_eqs.clear();
             for (int i = 0; i < n; ++i) {
-                float cf = cl2cf(probs_per[i], cubes[c], cube_x);
+                float cf = evaluate_checker_vig_1ply(candidates[i], probs_per[i], cubes[c], *filter_s, cube_x);
                 cube_eqs.emplace_back(cf, i);
             }
+            // Ties broken on money cubeless equity. This decides WHICH
+            // candidates survive to the cubeful rescore, and a move dropped
+            // here can never be recovered -- at a score where every cubeful
+            // key is bit-identical, survival was otherwise decided by
+            // introsort partitioning order.
+            //
+            // The tie test is exact equality, NOT MOVE_TIE_EPSILON: an
+            // epsilon comparator is not a strict weak ordering (a~b, b~c,
+            // a!~c), which is undefined behaviour in std::sort. Exact
+            // equality gives a plain lexicographic order and covers the
+            // bit-identical case that actually occurs.
             std::sort(cube_eqs.begin(), cube_eqs.end(),
-                      [](const std::pair<float, int>& a,
-                         const std::pair<float, int>& b) {
-                          return a.first > b.first;
+                      [&](const std::pair<float, int>& a,
+                          const std::pair<float, int>& b) {
+                          if (a.first != b.first) return a.first > b.first;
+                          return cubeless_equity(probs_per[a.second])
+                               > cubeless_equity(probs_per[b.second]);
                       });
             float best_cf = cube_eqs[0].first;
             int keep = 0;
@@ -1023,6 +1088,7 @@ void MultiPlyStrategy::best_move_index_cubeful_multi(
 
     if (survivors.size() == 1) {
         for (int c = 0; c < n_cubes; ++c) out_indices[c] = survivors[0];
+        if (scores) (*scores)[survivors[0]].survivor = true;
         return;
     }
 
@@ -1064,6 +1130,7 @@ void MultiPlyStrategy::best_move_index_cubeful_multi(
 
     if (survivors.size() == 1) {
         for (int c = 0; c < n_cubes; ++c) out_indices[c] = survivors[0];
+        if (scores) (*scores)[survivors[0]].survivor = true;
         return;
     }
 
@@ -1094,6 +1161,10 @@ void MultiPlyStrategy::best_move_index_cubeful_multi(
         }
     }
 
+    // The scored variant also takes each survivor's tree probs, which the
+    // walk accumulates anyway (probs_out only copies them out; every cache
+    // entry carries them), so the equities are unchanged.
+    std::vector<std::array<float, NUM_OUTPUTS>> tree_probs(scores ? n_surv : 0);
     auto eval_one = [&](int i) {
         Board opp_board = flip(candidates[survivors[i]]);
         // Serial inside (trial-level parallelism is across trials). The deep
@@ -1105,7 +1176,8 @@ void MultiPlyStrategy::best_move_index_cubeful_multi(
             cf_equities[i].data(),
             MoveFilters::TINY, 1,
             move_prefilter_ ? move_prefilter_.get() : nullptr,
-            /*fTop=*/false, nullptr, /*deep_prefilter=*/true);
+            /*fTop=*/false, scores ? &tree_probs[i] : nullptr,
+            /*deep_prefilter=*/true, &pre_move_board);
     };
 
     bool use_parallel = parallel_evaluate_ && n_plies_ > 2;
@@ -1135,7 +1207,66 @@ void MultiPlyStrategy::best_move_index_cubeful_multi(
                 best_surv_i = i;
             }
         }
+
+        // Tie-break, PAID ONLY WHEN A TIE EXISTS. This is the pick the trial
+        // actually plays at decision_ply > 1, so a flat score would otherwise
+        // send every tie to survivors[0] and undo the tie-break applied deeper
+        // in the search.
+        //
+        // The probs are re-derived at 1-ply here rather than threaded out of
+        // cubeful_equity_nply_multi: asking that call for probs makes every
+        // survivor miss any cache entry stored without them (see the
+        // out_probs note on CubefulEvalCache::get), which measured ~29% slower
+        // on the checker benchmark. Ties are rare, so this pays nothing in the
+        // common case.
+        //
+        // Ranked on the MOVER's own post-move probs and MAXIMISED -- unlike
+        // cf_equities above, which is opponent-POV and hence argmin'd.
+        int n_tied = 0;
+        for (int i = 0; i < n_surv; ++i) {
+            if (cf_equities[i][c] <= best_cf + MOVE_TIE_EPSILON) ++n_tied;
+        }
+        if (n_tied > 1) {
+            float best_cl = -1e30f;
+            for (int i = 0; i < n_surv; ++i) {
+                if (cf_equities[i][c] > best_cf + MOVE_TIE_EPSILON) continue;
+                const Board& cand = candidates[survivors[i]];
+                std::array<float, NUM_OUTPUTS> p;
+                GameResult gr = check_game_over(cand);
+                if (gr != GameResult::NOT_OVER) {
+                    p = terminal_probs(gr);
+                } else {
+                    p = base_->evaluate_probs(cand, pre_move_board);
+                }
+                clamp_probs_to_board(p, cand);
+                const float cl = cubeless_equity(p);
+                if (cl > best_cl) { best_cl = cl; best_surv_i = i; }
+            }
+        }
         out_indices[c] = survivors[best_surv_i];
+    }
+
+    // Survivors' full-depth scores for cubes[0], back in the mover's view:
+    // cf_equities is the opponent's pre-roll equity (mwc2eq'd in match play).
+    if (scores) {
+        const CubeInfo& oc = opp_cubes[0];
+        for (int i = 0; i < n_surv; ++i) {
+            const int idx = survivors[i];
+            ScoredCandidate& s = (*scores)[idx];
+            const float cf = cf_equities[i][0];
+            s.value = oc.is_money()
+                ? -cf
+                : 1.0f - eq2mwc(cf, oc.match.away1, oc.match.away2,
+                                oc.cube_value, oc.match.is_crawford);
+            s.probs = invert_probs(tree_probs[i]);
+            clamp_probs_to_board(s.probs, candidates[idx]);
+            // Survivors carry the N-ply tree's values even in bearoff range
+            // (they differ from the one-sided DB lookup), so only a finished
+            // game is an exact score here.
+            s.ply = check_game_over(candidates[idx]) != GameResult::NOT_OVER
+                ? 255 : static_cast<uint8_t>(n_plies_);
+            s.survivor = true;
+        }
     }
 }
 

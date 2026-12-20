@@ -1,14 +1,27 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 Mark Higgins
 #include "bgbot/strategy.h"
 #include "bgbot/board.h"
-#include "bgbot/cube.h"        // for CubeInfo + cl2cf (cube-aware defaults)
+#include "bgbot/cube.h"        // for cube-aware checker scoring
 #include "bgbot/encoding.h"
+#include "bgbot/neural_net.h"
+#include "bgbot/hybrid_nnue.h"
 #include <limits>
 #include <algorithm>
+#include <stdexcept>
+#include <typeinfo>
 #include <vector>
 
 namespace bgbot {
+
+CubeVigModel parse_cube_vig_model(std::string_view name, std::string_view strategy_type) {
+    if (name == "janowski") return CubeVigModel::Janowski;
+    if (name != "ridge" && name != "branch_net")
+        throw std::invalid_argument("cube_vig must be 'janowski', 'ridge', or 'branch_net'");
+    if (strategy_type != "backgame_pair_phased" && strategy_type != "hybrid_funnel")
+        throw std::invalid_argument("Fitted cube vig requires a phased S11 or Stage 12 strategy");
+    return name == "ridge" ? CubeVigModel::Ridge : CubeVigModel::BranchNet;
+}
 
 std::array<float, NUM_OUTPUTS> Strategy::evaluate_probs(
     const Board& board, bool pre_move_is_race) const
@@ -48,15 +61,8 @@ int Strategy::best_move_index(const std::vector<Board>& candidates,
 
 // ----- Cube-aware move selection (default implementations) -----
 //
-// Both defaults dispatch through batch_evaluate_candidates_equity_probs so
-// subclasses with optimized batch NN forward passes (e.g. GamePlanStrategy)
-// pick up the optimization automatically — no per-subclass override needed
-// for cubeful selection unless the subclass wants something fancier (e.g.
-// MultiPlyStrategy delegating to cubeful_equity_nply_multi).
-//
-// batch_evaluate_candidates_equity_probs already substitutes terminal_probs
-// for game-over candidates. We clamp afterward to enforce position invariants
-// before Janowski (cl2cf) sees them.
+// Clamp the candidate probabilities to enforce position invariants before
+// scoring the next roller's cube decision. Both selectors share the same tie-break rule.
 
 int Strategy::best_move_index_cubeful(
     const std::vector<Board>& candidates,
@@ -66,20 +72,21 @@ int Strategy::best_move_index_cubeful(
 {
     const int n = static_cast<int>(candidates.size());
     std::vector<std::array<float, NUM_OUTPUTS>> probs_per(n);
+    std::vector<double> equities(n);
     batch_evaluate_candidates_equity_probs(candidates, pre_move_board,
-                                           nullptr, probs_per.data());
+                                           equities.data(), probs_per.data());
 
-    int best_idx = 0;
-    float best_cf = -std::numeric_limits<float>::infinity();
+    // Same ranking rule as best_move_index_cubeful_multi below -- cubeful
+    // equity, ties broken on money cubeless equity. These two must never
+    // diverge: they are the cube-aware selection entry points, and a rollout's
+    // VR mean and its played move have to agree on the rule or luck stops
+    // having zero mean.
+    std::vector<float> cf_vals(n);
     for (int i = 0; i < n; ++i) {
         clamp_probs_to_board(probs_per[i], candidates[i]);
-        float cf = cl2cf(probs_per[i], ci, cube_x);
-        if (cf > best_cf) {
-            best_cf = cf;
-            best_idx = i;
-        }
+        cf_vals[i] = evaluate_checker_vig_1ply(candidates[i], probs_per[i], ci, *this, cube_x);
     }
-    return best_idx;
+    return pick_best_with_tiebreak(cf_vals.data(), probs_per.data(), n);
 }
 
 void Strategy::best_move_index_cubeful_multi(
@@ -91,36 +98,37 @@ void Strategy::best_move_index_cubeful_multi(
     int* out_indices) const
 {
     // Evaluate cubeless probs once per candidate (expensive part — NN batch),
-    // then loop cl2cf per cube state (cheap).
+    // then score the next cube decision for each cube state.
     const int n = static_cast<int>(candidates.size());
     std::vector<std::array<float, NUM_OUTPUTS>> probs_per(n);
-    // NOTE: tried batch_evaluate_candidates_equity_probs (Idea 5) and it
-    // segfaults under parallel trial dispatch. The batch implementation in
-    // GamePlanStrategy is not safe for concurrent use across many threads
-    // running this from inside rollout trials. Loop evaluate_probs instead.
-    for (int i = 0; i < n; ++i) {
-        GameResult r = check_game_over(candidates[i]);
-        if (r != GameResult::NOT_OVER) {
-            probs_per[i] = terminal_probs(r);
-        } else {
-            probs_per[i] = evaluate_probs(candidates[i], pre_move_board);
+    if (typeid(*this) == typeid(BackgameAwarePairStrategy) ||
+        typeid(*this) == typeid(HybridFunnelStrategy)) {
+        // Siblings share their pre-move network and hidden-layer base. The
+        // batch writes both arrays, even though only probabilities rank moves.
+        thread_local std::vector<double> equities;
+        equities.resize(n);
+        batch_evaluate_candidates_equity_probs(
+            candidates, pre_move_board, equities.data(), probs_per.data());
+    } else {
+        for (int i = 0; i < n; ++i) {
+            const GameResult result = check_game_over(candidates[i]);
+            probs_per[i] = result == GameResult::NOT_OVER
+                ? evaluate_probs(candidates[i], pre_move_board) : terminal_probs(result);
         }
     }
     for (int i = 0; i < n; ++i) {
         clamp_probs_to_board(probs_per[i], candidates[i]);
     }
 
+    // Rank by cubeful equity, breaking exact ties on money cubeless equity
+    // (see pick_best_with_tiebreak in cube.h). probs_per is already in hand,
+    // so the tie-break costs a handful of flops per candidate.
+    std::vector<float> cf_vals(n);
     for (int c = 0; c < n_cubes; ++c) {
-        int best_idx = 0;
-        float best_cf = -std::numeric_limits<float>::infinity();
         for (int i = 0; i < n; ++i) {
-            float cf = cl2cf(probs_per[i], cubes[c], cube_x);
-            if (cf > best_cf) {
-                best_cf = cf;
-                best_idx = i;
-            }
+            cf_vals[i] = evaluate_checker_vig_1ply(candidates[i], probs_per[i], cubes[c], *this, cube_x);
         }
-        out_indices[c] = best_idx;
+        out_indices[c] = pick_best_with_tiebreak(cf_vals.data(), probs_per.data(), n);
     }
 }
 
@@ -218,6 +226,22 @@ int Strategy::batch_evaluate_candidates_best_prob(
     }
     if (best_probs_out) *best_probs_out = best_probs;
     return best_idx;
+}
+
+void Strategy::evaluate_indexed_candidates_probs(
+    const std::vector<Board>& cands,
+    const int* idxs,
+    int n,
+    const Board& /*node_board*/,
+    uint64_t /*node_id*/,
+    int /*node_depth*/,
+    std::array<float, NUM_OUTPUTS>* out,
+    int /*pinned*/) const
+{
+    for (int j = 0; j < n; ++j) {
+        const Board& c = cands[idxs[j]];
+        out[idxs[j]] = evaluate_probs(c, is_race(c));
+    }
 }
 
 } // namespace bgbot

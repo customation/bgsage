@@ -4,10 +4,10 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "bgsage"
-version = "1.3.20260723"
+version = "3.2.20261217"
 description = "Open Sage bot engine — a neural-network backgammon engine"
 readme = "README.md"
-license = "AGPL-3.0-or-later"
+license = "MPL-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [
@@ -48,39 +48,34 @@ cmake.build-type = "Release"
 # The Python package tree lives under python/, not at the repo root.
 wheel.packages = ["python/bgsage"]
 
-# sdist contents: by default scikit-build-core ships git-tracked files.
-# We strip everything that isn't needed to rebuild the wheel — non-production
-# model weights, training intermediates, benchmark data, rollout dumps.
-# The wheel itself only bundles stage9 weights + the bearoff DB (via CMake).
+# sdist contents: by default scikit-build-core ships every git-tracked file.
+#
+# This repo tracks ~1 GB of training/benchmark/reference data, and PyPI caps a
+# single file at 100 MB. So the policy here is an ALLOWLIST, not a denylist:
+# exclude whole trees, then re-add only the handful of files a source build
+# actually needs. A denylist was tried first and did not hold — each new
+# dataset (money_benchmark, backgame_ref_positions, match_benchmark, …) slipped
+# through unnoticed and the sdist grew from 9 MB to 535 MB before this caught it.
 sdist.exclude = [
-    # Non-production trained weights (only S9 ships with the wheel)
-    "models/sl_s3_*",
-    "models/sl_s4_*",
-    "models/sl_s5_*",
-    "models/sl_s5s_*",
-    "models/sl_s6_*",
-    "models/sl_s7_*",
-    "models/sl_s8_*",
-    "models/sl_anchoring*",
-    "models/sl_attacking*",
-    "models/sl_priming*",
-    "models/sl_purerace*",
-    "models/sl_racing*",
-    "models/exp_*",
-    # TD (temporal-difference) training snapshots
-    "models/td_*",
-    # Training intermediates (GPW scan checkpoints)
-    "models/s*_gpw_scan/",
-    # Benchmark + rollout data (used for training, not runtime)
-    "data/benchmark_pr/",
-    "data/benchmark_cubeful_pr/",
-    "data/*-rollout*",
-    "data/*-train-data",
-    "data/*-benchmark-data",
-    "data/*.bm",
-    # Dev tooling — not needed to rebuild the wheel
+    "data/",
+    "models/",
+    "backgame_ref_positions/",
+    "experiments/cube_vig/artifacts/",
+    "experiments/cube_vig/artifacts_rule_transfer/",
+    "experiments/cube_vig/artifacts_match_fast/",
+    "experiments/nn_arch/",
+    "assets/",
     "scripts/",
     "tests/",
+    "logs/",
+]
+# Re-added after the excludes above. These patterns contain a "/", so they are
+# anchored to the repo root and cannot match copies under .claude/worktrees/.
+sdist.include = [
+    "data/bearoff_1sided.db",
+    # Stage 13 is always packaged. Stage 14 is an opt-in wheel build.
+    "models/sl_s13_cubeful.dcfn",
+    "models/sl_s14_search.s14",
 ]
 
 # ---------------------------------------------------------------------------
@@ -96,7 +91,7 @@ skip = [
 ]
 build-verbosity = 1
 # Smoke-test the built wheel: import the package, run a trivial analysis.
-test-command = "python -c \"from bgsage import BgBotAnalyzer, STARTING_BOARD; a = BgBotAnalyzer(); r = a.checker_play(STARTING_BOARD, 3, 1); print('ok', r.moves[0].equity)\""
+test-command = 'python "{project}/tests/wheel_smoke.py"'
 
 [tool.cibuildwheel.linux]
 # manylinux_2_28 gives us GCC 12+ which supports -mavx2/-mfma out of the box.
@@ -111,3 +106,14 @@ archs = ["x86_64", "arm64"]
 
 [tool.cibuildwheel.windows]
 archs = ["AMD64"]
+
+# C++17 aligned new/delete -- which std::make_unique emits for the over-aligned
+# Scratch and V4DepthScratch types in direct_cubeful.h -- is only available from
+# macOS 10.13, and cibuildwheel's default deployment target for the x86_64 wheels
+# is older than that, so AppleClang refuses to build them.  The arm64 wheels
+# already default to 11.0 and were unaffected, which is why only x86_64 failed;
+# scope the bump to x86_64 rather than setting it for all of macOS, since an
+# arm64 build cannot target a release older than 11.0.
+[[tool.cibuildwheel.overrides]]
+select = "*-macosx_x86_64"
+environment = { MACOSX_DEPLOYMENT_TARGET = "10.13" }

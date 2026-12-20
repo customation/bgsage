@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MPL-2.0
 # Copyright (C) 2026 Mark Higgins
 """Weight configuration for the 5-NN game plan strategy.
 
@@ -21,6 +21,126 @@ from typing import Any
 # (purerace, racing, attacking, priming, anchoring).
 
 MODELS: dict[str, dict[str, Any]] = {
+    "stage13": {
+        # Stage 13 (THE production model since 2026-12-12) — Single-file Hard-Routed Multi-Stem AVX-VNNI
+        # INT8 Direct Cubeful Engine (22.88 MB total, zero BearoffDB at runtime):
+        #   - sl_s13_cubeful.dcfn (.dcfn v6.3, flags |= 32|64: 14 standard Contact
+        #     FP16 NNUE stems S=160 + 2 Pure-Race FP16 NNUE stems S=128 + 6 role-
+        #     asymmetric Deep-BG checker stems/trunks (specs 29..34, glob144) +
+        #     6 decoupled Deep-BG 1P cube stems/trunks (specs 37..42, glob144):
+        #     29 frozen standard contact + 6 deep-BG checker + 2 race + 6 deep-BG
+        #     cube trunks -> Context-Factored ReGLU direct cubeful readout
+        #     G=32, E=16, Rh=32 + 78-way settled cube 1..32+ x owner x pass/bearoff
+        #     x outcome simplex + read-only 6-class masked cubeless head).
+        "hidden": (160,),
+        "files": ("sl_s13_cubeful.dcfn",),
+        "plans": "direct_cubeful",
+    },
+    "stage14": {
+        # Stage 14 adds three search networks to the Stage 13 value model.
+        # The additional weights apply only to unlimited play.
+        "hidden": (160, 64),
+        "files": ("sl_s13_cubeful.dcfn", "sl_s14_search.s14"),
+        "plans": "direct_cubeful",
+    },
+    "stage12": {
+        # Stage 12 (production 2026-12-09 to 2026-12-12, superseded by Stage 13)
+        # — 2-file Dual-Stem HybridNNUE-Funnel architecture (4.96 MB
+        # total vs 7.89 MB S11R3, L3-cache resident): sl_s12_purerace.hnfl
+        # (S=64, B=16, 1 ResReGLU block, 6 O(1) race globals) + HNF2 dual-stem
+        # sl_s12_contact_20h.hnfl:
+        #   - Block 0 (standard contact heads 0..12): S=160, B=24, 2 ResReGLU
+        #     blocks, 56 EXT56 tactical globals (2T-72 CRN calibrated).
+        #   - Block 1 (dedicated backgame specialist heads 13..26 -> 27 total
+        #     contact heads): S=160, B=64, 2 ResReGLU blocks, 112 BG112 globals
+        #     (EXT88 21-roll constructive tactics + 24 O(1) Snake/Far-Prime/
+        #     Backgame geometry features), 14 specialist heads covering all 10
+        #     individual 2-anchor pairs (21..54) + bg_p3 + Containment + Snake
+        #     (root-pinned at head 18) + Massive, with 2T-54 CRN calibration.
+        # Default cube vig is branch_net (unlimited 16-unit PointTable + TLS
+        # CheckerTactics and 64x32 match distilled directly onto Stage 12).
+        "hidden": (64, 160),
+        "files": ("sl_s12_purerace.hnfl", "sl_s12_contact_20h.hnfl"),
+        "plans": "hybrid_funnel",
+    },
+    "stage11": {
+        # S11R1 — Stage 11's first round, the back-game-aware phased layout
+        # (24 NNs), superseded as the production model by S11R2 ("stage11r"):
+        # Stage 9's 17 standard pair NNs carried UNCHANGED (indices 0-16) plus
+        #   17 bg_deep    21/31/32  (both anchors on the 1/2/3 points)
+        #   18 bg_middle  41/42/51/52 (one anchor on the 1/2 point, one higher)
+        #   19 bg_double  43/53/54  (two anchors, none deeper than the 3-pt)
+        #   20 bg_p3      early-containment positions the plan-pair gate rejects
+        #   21 bg_containment  the escaper-centric containment rule
+        #   22 bg_snake   a far-side prime trapping a straggler (root-routed)
+        #   23 bg_massive the benchmark's massive family (per-node routed)
+        # Routing: snake -> containment -> massive -> trio (by category) ->
+        # P3 -> standard pair NN; see select_nn_idx() in neural_net.cpp. The
+        # intermediate layouts this grew through (the 20-NN trio, 22-NN
+        # "stage11p", 23-NN "stage11s", 24-NN "stage11m") are history in
+        # CLAUDE.md; the strategy still accepts 22 or 23 paths for A/B work.
+        "hidden": (100,) + (400,) * 23,   # 17 standard + 3 trio + 2 phase + snake + massive = 24
+        "pattern": "sl_s9_{plan}.weights.best",   # standard NNs are Stage 9's
+        "plans": "backgame_pair_phased",
+        "canonical_map": [0,1,2,3,4,5,6,7,8,9,10,12,12,13,14,12,12],
+        "extra_backgame": ["sl_s11_bg_deep.weights.best",
+                           "sl_s11_bg_middle.weights.best",
+                           "sl_s11_bg_double.weights.best",
+                           "sl_s11_bg_p3.weights.best",
+                           "sl_s11_bg_containment.weights.best",
+                           "sl_s11_bg_snake.weights.best",
+                           "sl_s11_bg_massive.weights.best"],
+    },
+    "stage11r": {
+        # S11R2 (production until 2026-12-08, superseded by S11R3,
+        # "stage11r3") — Stage 11 with its seven
+        # specialists retrained on Stage-11-played targets (5,184 paths, 3-ply
+        # then 2-ply, never 1-ply; the "s11v2" piles), each by its installed
+        # net's own recipe. The snake net was retrained again after the snake
+        # rule was widened (straggler anywhere behind the prime, 2026-12-02),
+        # on rollouts S11R2 played under that rule (data/s11-bg-snake-broad-
+        # rollout + s11-bg-snake-exit1-broad-rollout). Same layout and routing
+        # as stage11; only the seven specialist files differ.
+        "hidden": (100,) + (400,) * 23,
+        "pattern": "sl_s9_{plan}.weights.best",
+        "plans": "backgame_pair_phased",
+        "canonical_map": [0,1,2,3,4,5,6,7,8,9,10,12,12,13,14,12,12],
+        "extra_backgame": ["sl_s11r_bg_deep.weights.best",
+                           "sl_s11r_bg_middle.weights.best",
+                           "sl_s11r_bg_double.weights.best",
+                           "sl_s11r_bg_p3.weights.best",
+                           "sl_s11r_bg_containment.weights.best",
+                           "sl_s11r_bg_snake.weights.best",
+                           "sl_s11r_bg_massive.weights.best"],
+    },
+    "stage11r3": {
+        # S11R3 (production 2026-12-08 to 2026-12-09, superseded by Stage 12)
+        # — S11R2 with its nets that
+        # were retrained on rollouts S11R2 played swapped in. Every such
+        # retraining goes into this entry's overrides, not into a new model.
+        # So far: net 05 (att_race), the Stage 8 net retrained per
+        # ATT_RACE_RETRAIN.md, round 1 on the 100k in-filter positions,
+        # round 2 adding the 40k continuation positions; att_race benchmark,
+        # 1-ply ER 29.89 -> 21.80 (pre-move routing), 24.38 -> 21.46 (own
+        # routing). Net 00 (purerace), the Stage 6 net (100 hidden) retrained
+        # per PURERACE_RETRAIN.md on the 250k Sage-played race candidates
+        # only (no GNUbg rows); purerace benchmark, 1-ply ER 12.67 -> 9.29,
+        # decision loss 0.89 -> 0.82 x1000. Its default cube vig is branch_net
+        # (resolve_cube_vig), as for every S11 model.
+        "hidden": (100,) + (400,) * 23,
+        "pattern": "sl_s9_{plan}.weights.best",
+        "plans": "backgame_pair_phased",
+        "canonical_map": [0,1,2,3,4,5,6,7,8,9,10,12,12,13,14,12,12],
+        "overrides": {"att_race": "sl_s11r3_att_race.weights.best",
+                      "purerace": "sl_s11r3_purerace.weights.best"},
+        "extra_backgame": ["sl_s11r_bg_deep.weights.best",
+                           "sl_s11r_bg_middle.weights.best",
+                           "sl_s11r_bg_double.weights.best",
+                           "sl_s11r_bg_p3.weights.best",
+                           "sl_s11r_bg_containment.weights.best",
+                           "sl_s11r_bg_snake.weights.best",
+                           "sl_s11r_bg_massive.weights.best"],
+    },
     "stage10": {
         # Gated blended backgame hybrid (21 NNs): Stage 9's full 19-NN model
         # carried UNCHANGED (indices 0-18, including sl_s9_player_bg/opponent_bg
@@ -88,7 +208,7 @@ MODELS: dict[str, dict[str, Any]] = {
 }
 
 # *** THE production model — change this single line to promote a new model ***
-PRODUCTION_MODEL: str = "stage9"
+PRODUCTION_MODEL: str = "stage13"
 
 _PLANS = ("purerace", "racing", "attacking", "priming", "anchoring")
 
@@ -107,6 +227,17 @@ _BACKGAME_PAIR_PLANS = _PAIR_PLANS + ("player_bg", "opponent_bg")
 # backgame NNs, used only when the backgame side's pip count is high (see the
 # C++ BackgameAwarePairStrategy pip routing).
 _BACKGAME_PAIR_PLANS_HYBRID = _BACKGAME_PAIR_PLANS + ("player_bg_pasko", "opponent_bg_pasko")
+# Stage 11 categorized trio: the 17 standard pair NNs plus one backgame NN per
+# category (deep / middle / double-anchor), shared by both sides.
+_BACKGAME_PAIR_PLANS_CATEGORIZED = _PAIR_PLANS + ("bg_deep", "bg_middle", "bg_double")
+# Stage 11 phased: the trio plus an early-containment NN that takes the
+# containment positions Stage 9's plan-pair gate would hand to the standard
+# nets. Same length as the Stage 10 hybrid — the strategy type, not the count,
+# tells the C++ which layout it is.
+_BACKGAME_PAIR_PLANS_PHASED = _BACKGAME_PAIR_PLANS_CATEGORIZED + ("bg_p3", "bg_containment")
+# ... and with the snake NN at index 22 (23 NNs; the count tells them apart).
+_BACKGAME_PAIR_PLANS_PHASED_SNAKE = _BACKGAME_PAIR_PLANS_PHASED + ("bg_snake",)
+_BACKGAME_PAIR_PLANS_PHASED_MASSIVE = _BACKGAME_PAIR_PLANS_PHASED_SNAKE + ("bg_massive",)
 
 # Bearoff database filename (stored in data/ directory)
 BEAROFF_DB_FILENAME = "bearoff_1sided.db"
@@ -150,14 +281,23 @@ def bearoff_db_path() -> str | None:
     return path if os.path.exists(path) else None
 
 
+def is_direct_cubeful_model(name: str) -> bool:
+    """Return True if the named model uses the probability-free direct cubeful engine."""
+    return MODELS.get(name, {}).get("plans") == "direct_cubeful"
+
+
 def is_pair_model(name: str) -> bool:
-    """Return True if the named model uses a pair strategy (17-NN or 19-NN)."""
-    return MODELS.get(name, {}).get("plans") in ("pair", "backgame_pair")
+    """Return True if the named model uses a pair, hybrid-funnel, or direct-cubeful config."""
+    return MODELS.get(name, {}).get("plans") in (
+        "pair", "backgame_pair", "backgame_pair_categorized",
+        "backgame_pair_phased", "hybrid_funnel", "direct_cubeful")
 
 
 def is_backgame_pair_model(name: str) -> bool:
-    """Return True if the named model uses the 19-NN backgame-aware pair strategy."""
-    return MODELS.get(name, {}).get("plans") == "backgame_pair"
+    """Return True if the named model uses the backgame-aware pair strategy
+    (19, 20 or 21 NNs — the C++ BackgameAwarePairStrategy class)."""
+    return MODELS.get(name, {}).get("plans") in (
+        "backgame_pair", "backgame_pair_categorized", "backgame_pair_phased")
 
 
 def default_weights() -> "WeightConfig | WeightConfigPair":
@@ -265,7 +405,7 @@ class WeightConfig:
                 f"Unknown model {name!r}. Available: {available}"
             )
         cfg = MODELS[name]
-        if cfg.get("plans") in ("pair", "backgame_pair"):
+        if is_pair_model(name):
             return WeightConfigPair.from_model(name)
         hidden = cfg["hidden"]
         pattern = cfg["pattern"]
@@ -357,9 +497,24 @@ class WeightConfigPair:
     @property
     def plan_names(self) -> tuple[str, ...]:
         """Tuple of plan names matching this config's length."""
+        if self.strategy_type == "direct_cubeful":
+            if len(self.paths) == 1:
+                return ("unified_dcfn",)
+            if len(self.paths) == 2:
+                return ("unified_dcfn", "stage14_search")
+            return ("purerace", "contact_20h", "cubeful_dcfn")[:len(self.paths)]
+        if self.strategy_type == "hybrid_funnel":
+            return ("purerace", "contact_20h", "pc_dovn")[:len(self.paths)]
         n = len(self.paths)
+        if self.strategy_type == "backgame_pair_phased":
+            if n == 24:
+                return _BACKGAME_PAIR_PLANS_PHASED_MASSIVE
+            return (_BACKGAME_PAIR_PLANS_PHASED_SNAKE if n == 23
+                    else _BACKGAME_PAIR_PLANS_PHASED)
         if n == 21:
             return _BACKGAME_PAIR_PLANS_HYBRID
+        if n == 20:
+            return _BACKGAME_PAIR_PLANS_CATEGORIZED
         return _BACKGAME_PAIR_PLANS if n == 19 else _PAIR_PLANS
 
     @property
@@ -378,8 +533,19 @@ class WeightConfigPair:
             raise KeyError(f"Unknown model {name!r}")
         cfg = MODELS[name]
         plans_type = cfg.get("plans")
-        if plans_type not in ("pair", "backgame_pair"):
+        if plans_type in ("hybrid_funnel", "direct_cubeful"):
+            models_dir = _models_dir()
+            paths = [
+                fn if os.path.isabs(fn) else os.path.join(models_dir, fn)
+                for fn in cfg["files"]
+            ]
+            return cls(paths=paths, hiddens=list(cfg["hidden"]), strategy_type=plans_type)
+        if plans_type not in ("pair", "backgame_pair", "backgame_pair_categorized",
+                              "backgame_pair_phased"):
             raise ValueError(f"Model {name!r} is not a pair model")
+        # The pattern-formatted names: 19 for the backgame pair; 17 for the
+        # plain pair AND the categorized trio (whose backgame NNs come in via
+        # extra_backgame, like Stage 10's).
         plan_names = _BACKGAME_PAIR_PLANS if plans_type == "backgame_pair" else _PAIR_PLANS
         hidden = list(cfg["hidden"])
         pattern = cfg["pattern"]
@@ -396,7 +562,14 @@ class WeightConfigPair:
         # Pip-routed hybrid models append extra backgame NNs (indices 19, 20).
         for extra in cfg.get("extra_backgame", []):
             paths.append(os.path.join(models_dir, extra))
-        return cls(paths=paths, hiddens=hidden, strategy_type=plans_type)
+        # The categorized model is still the C++ BackgameAwarePairStrategy
+        # (it branches on the path count), so it dispatches as backgame_pair;
+        # the phased layout shares the hybrid's count, so it keeps its own
+        # strategy type and the C++ constructor takes a flag.
+        strategy_type = ("backgame_pair"
+                         if plans_type == "backgame_pair_categorized"
+                         else plans_type)
+        return cls(paths=paths, hiddens=hidden, strategy_type=strategy_type)
 
     def validate(self) -> None:
         """Check that all weight files exist."""

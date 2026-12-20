@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-License-Identifier: MPL-2.0
 # Copyright (C) 2026 Mark Higgins
 """bgsage — the Open Sage bot engine, a neural-network backgammon engine.
 
@@ -28,6 +28,7 @@ from .board import (
     is_crashed,
     is_race,
     possible_moves,
+    possible_moves_all,
     possible_single_die_moves,
 )
 from .types import (
@@ -43,7 +44,24 @@ from .types import (
 from .gnubg import GnuBgAnalyzer
 from .luck import luck_from_equities, roll_luck
 from .types import LuckResult, RollEquity
-from .weights import MODELS, PRODUCTION_MODEL, WeightConfig, WeightConfigPair, default_weights
+from .weights import (
+    MODELS,
+    PRODUCTION_MODEL,
+    WeightConfig,
+    WeightConfigPair,
+    default_weights,
+    is_direct_cubeful_model,
+)
+from .simulation import GameConfig, SimulationCancelled, SimulationLimitExceeded, simulate_game, simulate_match
+from .direct_cubeful import (
+    CUBE_LABELS,
+    CubeLevelBreakdown,
+    DirectCheckerMove,
+    DirectCubeResult,
+    DirectCubefulAnalyzer,
+    DirectPostMoveResult,
+    IntuitiveCubefulAnalytics,
+)
 
 # Re-export TrialEvalConfig from the C++ bindings for convenient access
 try:
@@ -53,6 +71,7 @@ except (ImportError, AttributeError):
     TrialEvalConfig = None
 
 __all__ = [
+    "GameConfig", "SimulationCancelled", "SimulationLimitExceeded", "simulate_game", "simulate_match",
     "BgBotAnalyzer",
     "RolloutCancelled",
     "GnuBgAnalyzer",
@@ -64,8 +83,16 @@ __all__ = [
     "WeightConfig",
     "WeightConfigPair",
     "default_weights",
+    "is_direct_cubeful_model",
     "PRODUCTION_MODEL",
     "MODELS",
+    "CUBE_LABELS",
+    "CubeLevelBreakdown",
+    "DirectCheckerMove",
+    "DirectCubeResult",
+    "DirectCubefulAnalyzer",
+    "DirectPostMoveResult",
+    "IntuitiveCubefulAnalytics",
     "Probabilities",
     "MoveAnalysis",
     "PostMoveAnalysis",
@@ -82,6 +109,7 @@ __all__ = [
     "STARTING_BOARD",
     "flip_board",
     "possible_moves",
+    "possible_moves_all",
     "possible_single_die_moves",
     "check_game_over",
     "classify_game_plan",

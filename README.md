@@ -6,19 +6,35 @@ move in this situation, with all the analytics to back it up", or "is this a dou
 
 ## What it Contains
 
+Complete, seeded game and match simulation is available through
+`from bgsage import simulate_game, simulate_match, GameConfig`. It records
+positions, dice, cube actions and scores for custom research. See
+[SIMULATION.md](SIMULATION.md) for examples, policy customization and rules.
+
+Run Sage against Sage at independently chosen evaluation levels with
+`python -m bgsage.h2h --a 1P --b 2P --games 100`. The runner reports
+raw and dice-luck-adjusted points per game and standard errors on the same
+games. See [H2H_LUCK_ADJUST.md](H2H_LUCK_ADJUST.md#run-sage-vs-sage) for setup
+and report details.
+
+An independently installed GNU Backgammon CLI can play either side. Add, for
+example, `--bot-b gnubg --b 2P` to select GNUbg's native 1-ply search.
+
+On Windows, an independently installed eXtreme Gammon 2 can also play either
+side through Batch Analyze. [XG setup and example](H2H_LUCK_ADJUST.md#run-sage-vs-xg)
+
 It is a joint Python/C++ library that includes:
+
 * A neural network-based backgammon bot.
 * Neural network training framework using both self play and supervised learning, including training code, benchmark scoring, with customizable inputs. Uses your NVIDIA GPU (via CUDA) if you have one.
 * The post-training weights for several different versions of the bot engine.
-* Multi-ply and rollout calculations that efficiently parallelize on the CPU. Full technical specifications of the algorithms are in MULTI-PLY.md (N-ply search and the cubeful evaluation engine) and ROLLOUT.md (truncated and full rollouts with variance reduction).
+* CPU-parallel search and simulation. See the [multi-ply search specification](MULTI-PLY.md) and the [rollout specification](ROLLOUT.md).
 * Test framework.
 * VIBING.md: information on how to use Claude Code-style tools to interact with and change it, and how to submit changes back to us (the maintainers). Most of this code was written by Anthropic's Claude Code and OpenAI's Codex.
 
 ## What Evaluation Levels Does It Support?
 
-The library supports "multi-ply" lookahead calculations. 1-ply is the raw neural network evaluation (we follow the XG/eXtreme Gammon
-numbering convention; GNUbg calls this "0-ply"). Adding a ply makes the calculation roughly 20x slower. It efficiently parallelizes
-these multi-ply calculations on your CPUs.
+The engine follows the XG/eXtreme Gammon ply convention. A 1-ply evaluation uses the neural network, or the exact bearoff database when applicable. Each additional ply looks ahead one turn and averages over the 21 distinct dice rolls with their probabilities. The CPU cost depends on the position, the requested analytics and the number of threads.
 
 It supports truncated rollout calculations, where it simulates the game several turns into the future and then stops the simulation, using bot evaluations at the leaves.
 
@@ -28,15 +44,114 @@ Truncated and full rollouts both include variance reduction and efficiently para
 
 ## What are Its Interfaces?
 
-It offers both Python and C++ interfaces for:
-* Checker play analytics: given a list of checker positions, the two dice, and cube information, it returns you a list of information about the top possible moves, sorted in descending order of equity; for each it gives you equity and cubeless post-move probabilities. You can specify the evaluation level.
-* Post-move position analytics: given a list of checker positions and the cube information, it returns you cubeful equity, cubeless equity, and the cubeless probabilities - for a post-move position (right before the opponent's turn).
-* Cube action analytics: given a list of checker positions and the cube information, it returns you cubeful equity information about the three states (ND, D/T, and D/P), cubeless equity, and the cubeless probabilities - for a pre-roll position.
-* Game plan classification: given a list of checkers, it returns the optimal game plans of the player and the opponent.
+The engine exposes Python and C++ interfaces. In Python, import `BgBotAnalyzer` from `bgsage`, create an analyzer with `eval_level="3ply"` and reuse it across positions to keep the model loaded. Pass `parallel_threads` to set the worker count. Each analytics call takes one 26-element board and the cube and match context relative to the player whose perspective the board represents.
+
+* `checker_play(board, die1, die2, ...)` ranks legal moves by equity and gives post-move probabilities and the evaluation level for each move.
+* `post_move_analytics(board, ...)` returns cubeless probabilities, cubeless equity and cubeful equity for the player who just moved, before the opponent rolls.
+* `cube_action(board, ...)` returns the optimal cube action, no-double, double/take and double/pass equities, and cubeless probabilities and equity for the player on roll.
+* Game plan classification identifies both players' game plans.
 * Game utilities (flip a board, etc).
+
+The production model is Stage 13 (`stage13`, `PRODUCTION_MODEL` in `python/bgsage/weights.py`), a direct cubeful engine: it values cubeful equity itself, so it takes no cube vig (`cube_vig` must be `None` or `"direct"`) and does not support `cubeful=False`. [Stage 13 interface](python/bgsage/direct_cubeful.py)
+
+S11 accepts `cube_vig="branch_net"` (default), `"ridge"`, or `"janowski"` on the analyzer and batch APIs. Older models use Janowski. The branch network prices no double and an accepted double separately. In unlimited play it adjusts for the Jacoby and beaver settings. In match play a small network estimates the 21-roll correction using the current board, score and cube state. Pass `max_cube_value` to price the remaining cube turns under a finite cap in either setting. [Algorithm, parameters and benchmark](CUBE_VIG.md)
+
+### Gammonless unlimited play with Stage 13
+
+Pass `gammonless=True` on an analysis call. A win pays one current cube even
+after a take, redouble or beaver. A pass pays the pre-offer cube. Jacoby has
+no effect. Set `beaver` explicitly to select the response rules.
+
+```python
+from bgsage import BgBotAnalyzer, STARTING_BOARD, GameConfig, flip_board, simulate_game
+
+sage = BgBotAnalyzer(eval_level="2ply")
+rules = dict(gammonless=True, beaver=False)
+plays = sage.checker_play(STARTING_BOARD, 6, 4, **rules)
+cube = sage.cube_action(flip_board(plays.moves[0].board), **rules)
+game = simulate_game(config=GameConfig(**rules), seed=42)
+```
+
+The same options apply to post-move analysis, rollouts, recorded paths, luck
+and batch calls. A batch position can override the batch defaults. The public
+Python API rejects gammonless match play and other stages. The default remains
+regular scoring. Use the result's `cubeless_equity` for the rule-aware value.
+`probs` still describes physical finishes and `probs.equity` uses the ordinary
+multiplier formula. The 78 settlement probabilities count all bearoffs as singles.
+See the [gammonless evaluation and validation report](experiments/gammonless/README.md).
+
+### Experimental Stage 14
+
+Stage 14 (`stage14`, formerly Swift) pairs the Stage 13 evaluator with
+three learned networks for unlimited checker play. Match play retains
+Stage 13 behavior. Use a source build or build an opt-in wheel with
+`python -m pip wheel . --no-deps --config-settings "cmake.define.BGSAGE_INCLUDE_STAGE14=ON"`.
+Standard wheels include only Stage 13 weights.
+
+```python
+from bgsage import BgBotAnalyzer, DirectCubefulAnalyzer, STARTING_BOARD, WeightConfig
+
+player = DirectCubefulAnalyzer(model="stage14", eval_level="1ply")
+choice = player.choose_move(STARTING_BOARD, 3, 1)
+analyzer = BgBotAnalyzer(weights=WeightConfig.from_model("stage14"), eval_level="3ply")
+cube = analyzer.cube_action(STARTING_BOARD)
+```
+
+At 1P, `choose_move` shortlists up to 12 contact plays and returns the
+chosen board or `None` on a forced pass. `checker_play` scores all legal
+plays and can find a move outside that shortlist. The close-play adjustment
+affects 1P equities only. Its accompanying outcome probabilities come from
+Stage 13. See [network design](experiments/swift/NOTES.md) and
+[full benchmark results](experiments/swift/FULL.md).
+
+## Benchmarking multi-ply and truncated-rollout analytics
+
+The timing runner measures 100 checker calls, 100 cube calls and 100 post-move calls. Each 100-position set is split evenly between unlimited play and five-point matches, with 20 positions per game plan. The cube and post-move calls use the same physical positions from opposite players' perspectives. The runner saves every returned field and reports timings by API, game plan and play format. [Positions and commands](data/multi_ply_benchmark/README.md)
+
+The CPU benchmark compares the original engine, the preceding release and the current engine at 1P–4P and 1T–3T. It reports wall time and accuracy against the same full-game rollout references on Linux and Windows. [All-level results](data/multi_ply_benchmark/experiments/truncated_pass2/results.md) · [Truncated-rollout experiments and reproduction](data/multi_ply_benchmark/experiments/truncated_pass2/README.md)
+
+On a 16-thread Linux Ryzen 7 9700X, full-game rollouts with 3P checker and cube decisions, variance reduction and 1,296 paths took 220.92 s across 15 public calls. The preceding engine took 262.00 s in the same run (1.19× speedup). The original control took 645.47 s on the same positions (2.92× cumulative). All checker rankings and cube recommendations agreed. [Full-rollout timings, inputs and complete outputs](data/multi_ply_benchmark/experiments/full_rollout_cpu/README.md)
+
+The [third CPU search study](data/multi_ply_benchmark/experiments/search_pass3/README.md)
+measures checker, cube and post-move latency against the preceding engine
+and checks the values against full-game rollouts.
+The [second CPU search study](data/multi_ply_benchmark/experiments/search_pass2/README.md)
+includes timings from the original engine across evaluation levels. The [first 3P study](data/multi_ply_benchmark/experiments/README.md)
+records the initial deterministic optimization and its full-game rollout comparisons.
+
+The [1T, 2T and 3T timing study](data/multi_ply_benchmark/experiments/truncated_16t/README.md)
+compares all three public truncated-rollout presets with the same fixed
+positions and full-game references. It includes the full analytics for
+every timed call, per-position wall times and rollout standard errors.
+
+The [2T and 3T optimization study](data/multi_ply_benchmark/experiments/truncated_search/README.md)
+profiles each trial phase and compares CPU implementations against the full-game references.
 
 ## How Does it Compare to XG?
 
 We tested money games and match play against eXtreme Gammon (XG), another popular backgammon analysis application. In particular, we tested Open Sage's 3T evaluations (truncated rollouts) to XG Roller ++ (an equivalent truncated rollout). The two bots were very close, with some weak evidence that Sage 3T is a bit stronger.
 
 Details of the tests, and instructions on how to replicate them, are in XG_COMPARISON.md
+
+## License
+
+Open Sage is released under the **Mozilla Public License 2.0** — see [LICENSE](LICENSE).
+
+That covers everything in this repository, including the **trained model weights** in
+`models/` and the bearoff database in `data/`. Those aren't source code, so to be
+unambiguous: they are licensed on exactly the same terms as the code, and you are free to
+use them in a commercial product.
+
+In plain English:
+
+* **You can use Open Sage in a commercial, closed-source product.** Import it, link it,
+  bundle the weights, ship it. Your own code stays yours, under whatever license you choose.
+* **If you modify a file that came from Open Sage and distribute it, publish that file's
+  source** under the MPL, so the improvement comes back to everyone. Files *you* write remain
+  entirely yours, even when they sit right alongside ours.
+* **Private use carries no obligations at all.** Experiment, retrain, tinker — if you aren't
+  distributing it, nothing is asked of you.
+
+The MPL is file-level copyleft, so the obligation is narrow and predictable: it attaches only
+to the files you changed, and never to the code you build around them. If you do improve the
+engine or train better weights, a pull request is very welcome.

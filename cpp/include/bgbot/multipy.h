@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 Mark Higgins
 #pragma once
 
@@ -12,10 +12,12 @@
 #include <cstdint>
 #include <functional>
 #include <thread>
+#include <mutex>
 
 namespace bgbot {
 
 class BearoffDB;  // forward declaration
+struct CubeDecision;
 
 // Lock-free shared position cache for cross-thread sharing during rollouts.
 // Multiple threads read/write concurrently using a per-entry state machine:
@@ -43,12 +45,17 @@ struct SharedPosCache {
         Entry* reservation = nullptr;
     };
 
-    std::vector<Entry> entries;
+    mutable std::vector<Entry> entries;
+    mutable std::once_flag allocate_entries;
     mutable std::atomic<std::size_t> hits{0};
     mutable std::atomic<std::size_t> misses{0};
     mutable std::atomic<std::size_t> inserts{0};
 
-    SharedPosCache() : entries(CAPACITY) {}
+    // A parallel rollout can complete entirely with scalar or live-cube
+    // evaluations. Materialize the table only when a tree actually uses it.
+    void ensure_entries() const {
+        std::call_once(allocate_entries, [this] { entries = std::vector<Entry>(CAPACITY); });
+    }
 
     void clear() {
         for (auto& e : entries) {
@@ -63,6 +70,7 @@ struct SharedPosCache {
 
     const std::array<float, NUM_OUTPUTS>* lookup(std::size_t h, int plies,
                                                   const Board& board) const {
+        ensure_entries();
         std::size_t key = h | 1;
         std::size_t idx = key & MASK;
         for (int probe = 0; probe < MAX_PROBE; ++probe) {
@@ -80,6 +88,7 @@ struct SharedPosCache {
     }
 
     LookupResult lookup_or_reserve(std::size_t h, int plies, const Board& board) {
+        ensure_entries();
         std::size_t key = h | 1;
         std::size_t idx = key & MASK;
         for (int probe = 0; probe < MAX_PROBE; ++probe) {
@@ -143,6 +152,7 @@ struct SharedPosCache {
 
     void insert(std::size_t h, int plies, const Board& board,
                 const std::array<float, NUM_OUTPUTS>& probs) {
+        ensure_entries();
         std::size_t key = h | 1;
         std::size_t idx = key & MASK;
         for (int probe = 0; probe < MAX_PROBE; ++probe) {
@@ -293,6 +303,40 @@ public:
         float cube_x,
         int* out_indices) const override;
 
+    // One candidate's score as best_move_index_cubeful_multi ranked it, for
+    // cubes[0] (the cube that drives a rollout trial's shared board).
+    //   value: mover's cubeful value -- money: equity per current cube;
+    //          match: MWC.
+    //   probs: cubeless post-move probabilities, mover's perspective, at the
+    //          same depth as `value`.
+    //   ply:   1 for the 1-ply cubeful screen, n_plies() for a survivor of the
+    //          full-depth rescore, 255 when the probabilities are exact
+    //          (a terminal board or a bearoff-database position).
+    //   survivor: reached the final pick (the rescore, or the screen when it
+    //          left a single survivor).
+    struct ScoredCandidate {
+        float value = 0.0f;
+        std::array<float, NUM_OUTPUTS> probs{};
+        uint8_t ply = 1;
+        bool survivor = false;
+    };
+
+    // best_move_index_cubeful_multi with an optional score output. When
+    // `scores` is non-null and there are at least two candidates at
+    // n_plies() >= 2, it receives one entry per candidate (indexed like
+    // `candidates`); otherwise it is left empty. The picks are identical to
+    // best_move_index_cubeful_multi: the scores are only copied out of the
+    // values the selection already computes (the full-depth survivors' probs
+    // are accumulated through the same tree walk).
+    void best_move_index_cubeful_multi_scored(
+        const std::vector<Board>& candidates,
+        const Board& pre_move_board,
+        const CubeInfo* cubes,
+        int n_cubes,
+        float cube_x,
+        int* out_indices,
+        std::vector<ScoredCandidate>* scores) const;
+
     // Cache management.
     void clear_cache() const;
     size_t cache_size() const;
@@ -335,6 +379,7 @@ public:
     const MoveFilter& move_filter() const { return move_filter_; }
     const std::vector<MoveFilterStep>& filter_chain() const { return filter_chain_; }
     const Strategy& base_strategy() const { return *base_; }
+    CubeVigModel cube_vig_model() const override { return base_->cube_vig_model(); }
 
 private:
     static std::atomic<std::uint64_t> next_cache_salt_;
@@ -402,13 +447,11 @@ private:
         static std::atomic<std::size_t> global_hits;
         static std::atomic<std::size_t> global_misses;
 
-        PosCache() : entries(CAPACITY) {
-            clear();
-        }
-
         void clear() {
-            std::memset(entries.data(), 0, CAPACITY * sizeof(CacheEntry));
-            count = 0;
+            if (count != 0) {
+                std::memset(entries.data(), 0, entries.size() * sizeof(CacheEntry));
+                count = 0;
+            }
             hits = 0;
             misses = 0;
         }
@@ -418,6 +461,10 @@ private:
         // protect against hash collisions (different positions with same hash).
         const std::array<float, NUM_OUTPUTS>* lookup(std::size_t h, int plies,
                                                       const Board& board) const {
+            if (entries.empty()) {
+                global_misses.fetch_add(1, std::memory_order_relaxed);
+                return nullptr;
+            }
             // Ensure hash is never 0 (our empty marker)
             std::size_t key = h | 1;
             std::size_t idx = key & MASK;
@@ -439,6 +486,8 @@ private:
 
         void insert(std::size_t h, int plies, const Board& board,
                     const std::array<float, NUM_OUTPUTS>& probs) {
+            // Standard cubeful search never populates this hybrid search cache.
+            if (entries.empty()) entries.resize(CAPACITY);
             // Clear if too full (>75% load factor)
             if (count >= (CAPACITY * 3) / 4) {
                 clear();
@@ -494,5 +543,9 @@ void multipy_parallel_for(int n_items, int n_threads,
 // until all workers complete. Useful for work-stealing patterns where each
 // worker pulls items from a shared atomic counter.
 void multipy_parallel_run(int n_workers, const std::function<void()>& fn);
+
+// A caller inside the pool can complete every unclaimed item itself. On return,
+// every callback has finished, even if queued helpers have not started yet.
+void multipy_cooperative_for(int n_items, int n_workers, std::function<void(int)> fn);
 
 } // namespace bgbot

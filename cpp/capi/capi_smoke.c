@@ -1,26 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later
- * Smoke test: load stage9 weights, evaluate the starting position.
- * Usage: capi_smoke <models_dir> <bearoff_db_path>
+ * Smoke test: load the Stage 13 model, evaluate the starting position.
+ * Usage: capi_smoke <path to sl_s13_cubeful.dcfn>
  */
 #include <stdio.h>
 #include <string.h>
 
 #include "bgbot/capi.h"
-
-/* stage9 slot order with the canonical map already applied (19 slots,
- * 15 distinct files; slots 11,12,15,16 alias slot 12's file). */
-static const char* kPlanFiles[19] = {
-    "sl_s9_purerace.weights.best",  "sl_s9_race_race.weights.best",
-    "sl_s9_race_att.weights.best",  "sl_s9_race_prim.weights.best",
-    "sl_s9_race_anch.weights.best", "sl_s9_att_race.weights.best",
-    "sl_s9_att_att.weights.best",   "sl_s9_att_prim.weights.best",
-    "sl_s9_att_anch.weights.best",  "sl_s9_prim_race.weights.best",
-    "sl_s9_prim_att.weights.best",  "sl_s9_prim_anch.weights.best",
-    "sl_s9_prim_anch.weights.best", "sl_s9_anch_race.weights.best",
-    "sl_s9_anch_att.weights.best",  "sl_s9_prim_anch.weights.best",
-    "sl_s9_prim_anch.weights.best", "sl_s9_player_bg.weights.best",
-    "sl_s9_opponent_bg.weights.best",
-};
 
 static const int kStartingBoard[BGSAGE_BOARD_SIZE] = {
     0, -2, 0, 0, 0, 0, 5, 0, 3, 0, 0, 0, -5,
@@ -28,27 +13,15 @@ static const int kStartingBoard[BGSAGE_BOARD_SIZE] = {
 };
 
 int main(int argc, char** argv) {
-    if (argc < 3) {
-        fprintf(stderr, "usage: capi_smoke <models_dir> <bearoff_db>\n");
+    if (argc < 2) {
+        fprintf(stderr, "usage: capi_smoke <model.dcfn>\n");
         return 2;
-    }
-    static char paths[19][1024];
-    const char* path_ptrs[19];
-    int hiddens[19];
-    for (int i = 0; i < 19; ++i) {
-        snprintf(paths[i], sizeof(paths[i]), "%s/%s", argv[1], kPlanFiles[i]);
-        path_ptrs[i] = paths[i];
-        hiddens[i] = i == 0 ? 100 : 400;
     }
 
     char err[512] = {0};
     bgsage_engine_config config;
     memset(&config, 0, sizeof(config));
-    config.strategy_type = "backgame_pair";
-    config.weight_paths = path_ptrs;
-    config.hidden_sizes = hiddens;
-    config.n_weights = 19;
-    config.bearoff_db_path = argv[2];
+    config.model_path = argv[1];
     config.kind = BGSAGE_KIND_PLY;
     config.n_plies = 1;
     config.threads = 1;
@@ -80,6 +53,12 @@ int main(int argc, char** argv) {
     printf("3-1: %d moves; best eq=%+.4f win=%.4f (p8=%d p5=%d p6=%d)\n",
            n_moves, moves[0].cubeful, moves[0].probs.win,
            moves[0].board[8], moves[0].board[5], moves[0].board[6]);
+    if (n_moves < 2 || moves[0].equity_diff != 0.0 || moves[1].equity_diff > 0.0 ||
+        moves[1].cubeful > moves[0].cubeful) {
+        fprintf(stderr, "FAIL: moves are not ranked best first (diffs %+.4f, %+.4f)\n",
+                moves[0].equity_diff, n_moves > 1 ? moves[1].equity_diff : 0.0);
+        return 1;
+    }
 
     bgsage_cube_result cr;
     if (bgsage_cube_action(engine, kStartingBoard, &cube, &cr, err, sizeof(err)) != BGSAGE_OK) {
@@ -99,6 +78,28 @@ int main(int argc, char** argv) {
         fprintf(stderr, "FAIL: start win prob out of range\n");
         return 1;
     }
+    /* A list that does not fit is refused, never cut short. */
+    bgsage_move one_move[1];
+    if (bgsage_checker_play(engine, kStartingBoard, 3, 1, &cube,
+                            one_move, 1, &n_moves, err, sizeof(err)) != BGSAGE_E_BUFFER_SMALL) {
+        fprintf(stderr, "FAIL: a 1-entry buffer was not refused as too small\n");
+        return 1;
+    }
+
+    bgsage_rollout_config two_t, three_t;
+    if (bgsage_rollout_level_params(BGSAGE_ROLLOUT_2T, &two_t) != BGSAGE_OK ||
+        bgsage_rollout_level_params(BGSAGE_ROLLOUT_3T, &three_t) != BGSAGE_OK ||
+        bgsage_rollout_level_params(BGSAGE_ROLLOUT_3T + 1, &three_t) != BGSAGE_E_INVALID_ARG) {
+        fprintf(stderr, "FAIL: rollout level params\n");
+        return 1;
+    }
+    printf("2T: %d trials depth %d checker %d->%d cube %d->%d\n",
+           two_t.n_trials, two_t.truncation_depth, two_t.decision_ply, two_t.late_ply,
+           two_t.cube_ply, two_t.cube_late_ply);
+    printf("3T: %d trials depth %d checker %d->%d cube %d->%d\n",
+           three_t.n_trials, three_t.truncation_depth, three_t.decision_ply, three_t.late_ply,
+           three_t.cube_ply, three_t.cube_late_ply);
+
     bgsage_engine_destroy(engine);
     printf("SMOKE OK\n");
     return 0;

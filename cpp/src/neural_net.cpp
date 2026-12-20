@@ -1,8 +1,10 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 Mark Higgins
 #include "bgbot/neural_net.h"
+#include "bgbot/hybrid_nnue.h"
 #include "bgbot/board.h"
 #include "bgbot/encoding.h"
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <random>
@@ -61,21 +63,30 @@ static inline float fast_sigmoid(float x) {
 // Max error vs std::exp: ~1-2 ULP (better than the LUT approach).
 // Used for the hidden layer sigmoid in the column-major forward pass.
 #if defined(BGBOT_USE_AVX2)
+constexpr float exp_bound = 88.3762626647949f;
+constexpr float log2_e = 1.44269504088896341f;
+constexpr float ln2_high = 0.693359375f;
+constexpr float ln2_low = -2.12194440e-4f;
+constexpr float exp_coeff[] = {
+    1.9875691500E-4f, 1.3981999507E-3f, 8.3334519073E-3f,
+    4.1665795894E-2f, 1.6666665459E-1f, 5.0000001201E-1f
+};
+
 static inline __m256 exp256_ps(__m256 x) {
     // Cephes exp polynomial constants
     const __m256 one    = _mm256_set1_ps(1.0f);
     const __m256 half   = _mm256_set1_ps(0.5f);
-    const __m256 exp_hi = _mm256_set1_ps(88.3762626647949f);
-    const __m256 exp_lo = _mm256_set1_ps(-88.3762626647949f);
-    const __m256 log2e  = _mm256_set1_ps(1.44269504088896341f);
-    const __m256 c1     = _mm256_set1_ps(0.693359375f);
-    const __m256 c2     = _mm256_set1_ps(-2.12194440e-4f);
-    const __m256 p0     = _mm256_set1_ps(1.9875691500E-4f);
-    const __m256 p1     = _mm256_set1_ps(1.3981999507E-3f);
-    const __m256 p2     = _mm256_set1_ps(8.3334519073E-3f);
-    const __m256 p3     = _mm256_set1_ps(4.1665795894E-2f);
-    const __m256 p4     = _mm256_set1_ps(1.6666665459E-1f);
-    const __m256 p5     = _mm256_set1_ps(5.0000001201E-1f);
+    const __m256 exp_hi = _mm256_set1_ps(exp_bound);
+    const __m256 exp_lo = _mm256_set1_ps(-exp_bound);
+    const __m256 log2e  = _mm256_set1_ps(log2_e);
+    const __m256 c1     = _mm256_set1_ps(ln2_high);
+    const __m256 c2     = _mm256_set1_ps(ln2_low);
+    const __m256 p0     = _mm256_set1_ps(exp_coeff[0]);
+    const __m256 p1     = _mm256_set1_ps(exp_coeff[1]);
+    const __m256 p2     = _mm256_set1_ps(exp_coeff[2]);
+    const __m256 p3     = _mm256_set1_ps(exp_coeff[3]);
+    const __m256 p4     = _mm256_set1_ps(exp_coeff[4]);
+    const __m256 p5     = _mm256_set1_ps(exp_coeff[5]);
 
     // Clamp input
     x = _mm256_min_ps(x, exp_hi);
@@ -117,94 +128,62 @@ static inline __m256 sigmoid256_ps(__m256 x) {
     __m256 exp_neg_x = exp256_ps(neg_x);
     return _mm256_div_ps(one, _mm256_add_ps(one, exp_neg_x));
 }
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+// GCC and Clang can target AVX-512F in this function while the rest of the
+// x86 binary retains its AVX2/FMA baseline. forward_with_deltas checks the
+// host CPU and hidden width before calling the wide path.
+#define BGBOT_WIDE_DELTA 1
+// Keep the AVX2 Cephes range reduction and polynomial in each lane. Only the
+// hidden layer is widened, so the five output dot products keep their sum order.
+__attribute__((target("avx512f,fma")))
+static inline __m512 sigmoid512_ps(__m512 hidden) {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    __m512 x = _mm512_sub_ps(_mm512_setzero_ps(), hidden);
+    x = _mm512_max_ps(_mm512_min_ps(x, _mm512_set1_ps(exp_bound)), _mm512_set1_ps(-exp_bound));
+    const __m512 n = _mm512_floor_ps(_mm512_fmadd_ps(x, _mm512_set1_ps(log2_e), _mm512_set1_ps(0.5f)));
+    x = _mm512_sub_ps(x, _mm512_mul_ps(n, _mm512_set1_ps(ln2_high)));
+    x = _mm512_sub_ps(x, _mm512_mul_ps(n, _mm512_set1_ps(ln2_low)));
+    __m512 poly = _mm512_set1_ps(exp_coeff[0]);
+    for (int i = 1; i < 6; ++i)
+        poly = _mm512_fmadd_ps(poly, x, _mm512_set1_ps(exp_coeff[i]));
+    poly = _mm512_add_ps(_mm512_fmadd_ps(poly, _mm512_mul_ps(x, x), x), one);
+    const __m512i exponent = _mm512_add_epi32(_mm512_cvttps_epi32(n), _mm512_set1_epi32(127));
+    const __m512 scale = _mm512_castsi512_ps(_mm512_slli_epi32(exponent, 23));
+    return _mm512_div_ps(one, _mm512_add_ps(one, _mm512_mul_ps(poly, scale)));
+}
+
+__attribute__((target("avx512f,fma")))
+static void activate_wide_deltas(const float* saved, const float* weights, int width,
+                                 const int* columns, const float* changes, int count, float* hidden) {
+    int h = 0;
+    for (; h + 63 < width; h += 64) {
+        __m512 sum0 = _mm512_loadu_ps(saved + h);
+        __m512 sum1 = _mm512_loadu_ps(saved + h + 16);
+        __m512 sum2 = _mm512_loadu_ps(saved + h + 32);
+        __m512 sum3 = _mm512_loadu_ps(saved + h + 48);
+        for (int d = 0; d < count; ++d) {
+            const float* w = weights + columns[d] * width + h;
+            const __m512 delta = _mm512_set1_ps(changes[d]);
+            sum0 = _mm512_fmadd_ps(delta, _mm512_loadu_ps(w), sum0);
+            sum1 = _mm512_fmadd_ps(delta, _mm512_loadu_ps(w + 16), sum1);
+            sum2 = _mm512_fmadd_ps(delta, _mm512_loadu_ps(w + 32), sum2);
+            sum3 = _mm512_fmadd_ps(delta, _mm512_loadu_ps(w + 48), sum3);
+        }
+        _mm512_storeu_ps(hidden + h, sigmoid512_ps(sum0));
+        _mm512_storeu_ps(hidden + h + 16, sigmoid512_ps(sum1));
+        _mm512_storeu_ps(hidden + h + 32, sigmoid512_ps(sum2));
+        _mm512_storeu_ps(hidden + h + 48, sigmoid512_ps(sum3));
+    }
+    for (; h < width; h += 16) {
+        __m512 sums = _mm512_loadu_ps(saved + h);
+        for (int d = 0; d < count; ++d)
+            sums = _mm512_fmadd_ps(_mm512_set1_ps(changes[d]),
+                _mm512_loadu_ps(weights + columns[d] * width + h), sums);
+        _mm512_storeu_ps(hidden + h, sigmoid512_ps(sums));
+    }
+}
 #endif
 
-// ======================== NEON Vectorized Sigmoid ========================
-// The same Cephes approximation as sigmoid256_ps, operation for operation.
-//
-// This exists because without it ARM had no vectorized sigmoid at all, so the
-// hidden-layer loop below fell through to fast_sigmoid() for EVERY unit while
-// x86 used the polynomial. The LUT's documented error is < 1e-5 per unit; across
-// the hidden layers of 19 networks that accumulated to 3.9e-4 on the starting
-// position -- ARM evaluated it at WinProb 0.5272137 where x86 gave 0.5276, and
-// bit-identically so on Linux/gcc and macOS/clang alike, because it was never
-// floating-point noise. It was a different function.
-//
-// Faithfulness is the whole point, so nothing here is "improved":
-//   * Operation order matches exactly. FMA is exactly specified by IEEE-754, as
-//     are floor, mul, sub, add and div, so the same sequence on the same floats
-//     gives the same bits. Note the operand order differs between the two ISAs
-//     -- _mm256_fmadd_ps(a,b,c) is a*b+c, while vfmaq_f32(a,b,c) is a+b*c --
-//     which is the easiest thing to get quietly wrong here.
-//   * -x is written as 0-x rather than vnegq_f32, mirroring the AVX2 line. Only
-//     the sign of zero differs and exp(±0) is 1 either way, but a deliberate
-//     mirror is worth more than a micro-optimisation on a function whose only
-//     job is to agree.
-//   * Every call site steps by EIGHT even though this is a 4-wide function, so
-//     that the remainder handed to fast_sigmoid() is the same remainder AVX2
-//     hands it. A 4-wide loop is the obvious way to write it and is wrong:
-//     PureRace has 100 hidden units, so AVX2 runs 96 through the polynomial and
-//     the last 4 through the LUT, while a 4-wide loop would run all 100 through
-//     the polynomial -- reintroducing this exact bug in a smaller and much
-//     harder-to-find form. (Contact nets are 400 units and have no remainder,
-//     which is precisely why such a mistake would hide.)
-#if defined(BGBOT_USE_NEON)
-static inline float32x4_t exp_ps_neon(float32x4_t x) {
-    const float32x4_t one    = vdupq_n_f32(1.0f);
-    const float32x4_t half   = vdupq_n_f32(0.5f);
-    const float32x4_t exp_hi = vdupq_n_f32(88.3762626647949f);
-    const float32x4_t exp_lo = vdupq_n_f32(-88.3762626647949f);
-    const float32x4_t log2e  = vdupq_n_f32(1.44269504088896341f);
-    const float32x4_t c1     = vdupq_n_f32(0.693359375f);
-    const float32x4_t c2     = vdupq_n_f32(-2.12194440e-4f);
-    const float32x4_t p0     = vdupq_n_f32(1.9875691500E-4f);
-    const float32x4_t p1     = vdupq_n_f32(1.3981999507E-3f);
-    const float32x4_t p2     = vdupq_n_f32(8.3334519073E-3f);
-    const float32x4_t p3     = vdupq_n_f32(4.1665795894E-2f);
-    const float32x4_t p4     = vdupq_n_f32(1.6666665459E-1f);
-    const float32x4_t p5     = vdupq_n_f32(5.0000001201E-1f);
-
-    // Clamp input
-    x = vminq_f32(x, exp_hi);
-    x = vmaxq_f32(x, exp_lo);
-
-    // exp(x) = 2^n * exp(f) where f = x - n*ln(2) and n = floor(x/ln(2) + 0.5)
-    float32x4_t fx = vfmaq_f32(half, x, log2e);   // x*log2e + half
-    fx = vrndmq_f32(fx);                          // floor (ARMv8-A)
-
-    // Reduce: x = x - fx * ln(2) (two-step for precision)
-    float32x4_t tmp = vmulq_f32(fx, c1);
-    float32x4_t z   = vmulq_f32(fx, c2);
-    x = vsubq_f32(x, tmp);
-    x = vsubq_f32(x, z);
-    z = vmulq_f32(x, x);
-
-    // Horner polynomial evaluation
-    float32x4_t y = vfmaq_f32(p1, p0, x);   // p0*x + p1
-    y = vfmaq_f32(p2, y, x);
-    y = vfmaq_f32(p3, y, x);
-    y = vfmaq_f32(p4, y, x);
-    y = vfmaq_f32(p5, y, x);
-    y = vfmaq_f32(x, y, z);                 // y*z + x
-    y = vaddq_f32(y, one);
-
-    // Scale by 2^n: convert n to integer, shift into exponent bits.
-    // vcvtq_s32_f32 truncates toward zero, matching _mm256_cvttps_epi32.
-    int32x4_t imm0 = vcvtq_s32_f32(fx);
-    imm0 = vaddq_s32(imm0, vdupq_n_s32(0x7f));
-    imm0 = vshlq_n_s32(imm0, 23);
-    float32x4_t pow2n = vreinterpretq_f32_s32(imm0);
-
-    return vmulq_f32(y, pow2n);
-}
-
-static inline float32x4_t sigmoid_ps_neon(float32x4_t x) {
-    const float32x4_t one  = vdupq_n_f32(1.0f);
-    const float32x4_t zero = vdupq_n_f32(0.0f);
-    float32x4_t neg_x = vsubq_f32(zero, x);
-    float32x4_t exp_neg_x = exp_ps_neon(neg_x);
-    return vdivq_f32(one, vaddq_f32(one, exp_neg_x));
-}
 #endif
 
 // SIMD dot product: compute sum of a[i]*b[i] for i=0..n-1
@@ -431,13 +410,6 @@ std::array<float, NN_OUTPUTS> NeuralNetwork::forward(const float* inputs) const 
             __m256 v = _mm256_loadu_ps(&hiddens[h]);
             _mm256_storeu_ps(&hiddens[h], sigmoid256_ps(v));
         }
-#elif defined(BGBOT_USE_NEON)
-        // Two 4-wide stores per iteration rather than a 4-wide loop, so the
-        // tail left to fast_sigmoid() below is the SAME tail AVX2 leaves.
-        for (; h + 7 < nh; h += 8) {
-            vst1q_f32(&hiddens[h],     sigmoid_ps_neon(vld1q_f32(&hiddens[h])));
-            vst1q_f32(&hiddens[h + 4], sigmoid_ps_neon(vld1q_f32(&hiddens[h + 4])));
-        }
 #endif
         for (; h < nh; ++h) {
             hiddens[h] = fast_sigmoid(hiddens[h]);
@@ -634,13 +606,6 @@ void NeuralNetwork::forward_batch(
                 __m256 v = _mm256_loadu_ps(&hiddens[h]);
                 _mm256_storeu_ps(&hiddens[h], sigmoid256_ps(v));
             }
-#elif defined(BGBOT_USE_NEON)
-            // Two 4-wide stores per iteration rather than a 4-wide loop, so the
-            // tail left to fast_sigmoid() below is the SAME tail AVX2 leaves.
-            for (; h + 7 < nh; h += 8) {
-                vst1q_f32(&hiddens[h],     sigmoid_ps_neon(vld1q_f32(&hiddens[h])));
-                vst1q_f32(&hiddens[h + 4], sigmoid_ps_neon(vld1q_f32(&hiddens[h + 4])));
-            }
 #endif
             for (; h < nh; ++h) {
                 hiddens[h] = fast_sigmoid(hiddens[h]);
@@ -718,92 +683,47 @@ void NeuralNetwork::forward_batch(
 
 // ======================== Incremental (delta) evaluation ========================
 
+void NeuralNetwork::save_hidden_base(const float* inputs, float* saved_base, float* saved_inputs) const {
+    ensure_transposed_weights();
+    std::memcpy(saved_inputs, inputs, n_inputs_ * sizeof(float));
+    std::memcpy(saved_base, hidden_biases_.data(), n_hidden_ * sizeof(float));
+    // Accumulate in input order. The saved pre-sigmoid sums also serve as
+    // the unmodified input to the output pass when a prediction is needed.
+    for (int i = 0; i < n_inputs_; ++i) {
+        const float value = inputs[i];
+        if (value == 0.0f) continue;
+        const float* weights = hidden_weights_T_.data() + i * n_hidden_;
+        int h = 0;
+#if defined(BGBOT_USE_AVX2)
+        const __m256 v = _mm256_set1_ps(value);
+        for (; h + 7 < n_hidden_; h += 8) {
+            const __m256 product = _mm256_mul_ps(v, _mm256_loadu_ps(weights + h));
+            const __m256 sum = _mm256_add_ps(_mm256_loadu_ps(saved_base + h), product);
+            _mm256_storeu_ps(saved_base + h, sum);
+        }
+#elif defined(BGBOT_USE_NEON)
+        const float32x4_t v = vdupq_n_f32(value);
+        for (; h + 3 < n_hidden_; h += 4) {
+            const auto sum = vfmaq_f32(vld1q_f32(saved_base + h), v, vld1q_f32(weights + h));
+            vst1q_f32(saved_base + h, sum);
+        }
+#endif
+        for (; h < n_hidden_; ++h) saved_base[h] += value * weights[h];
+    }
+}
+
 std::array<float, NN_OUTPUTS> NeuralNetwork::forward_save_base(
     const float* inputs, float* saved_base, float* saved_inputs) const
 {
+    save_hidden_base(inputs, saved_base, saved_inputs);
     const int nh = n_hidden_;
-    const int ni = n_inputs_;
-    const int inp_stride = ni + 1;
     const int hid_stride = nh + 1;
-
-    ensure_transposed_weights();
-
-    // Save input vector for later delta computation
-    std::memcpy(saved_inputs, inputs, ni * sizeof(float));
-
-    // Compute hidden layer pre-sigmoid sums and save them
     float hiddens_stack[512];
     std::vector<float> hiddens_heap;
-    float* hiddens;
-    if (nh <= 512) {
-        hiddens = hiddens_stack;
-    } else {
+    float* hiddens = hiddens_stack;
+    if (nh > 512) {
         hiddens_heap.resize(nh);
         hiddens = hiddens_heap.data();
-    }
-
-    // Initialize with cached biases (contiguous memcpy)
-    std::memcpy(hiddens, hidden_biases_.data(), nh * sizeof(float));
-    std::memcpy(saved_base, hidden_biases_.data(), nh * sizeof(float));
-    for (int i = 0; i < ni; ++i) {
-        const float vi = inputs[i];
-        if (vi == 0.0f) continue;
-        const float* col = &hidden_weights_T_[i * nh];
-        int h = 0;
-#if defined(BGBOT_USE_AVX2)
-        __m256 vvi = _mm256_set1_ps(vi);
-        for (; h + 15 < nh; h += 16) {
-            __m256 base0 = _mm256_loadu_ps(&hiddens[h]);
-            __m256 wb0 = _mm256_loadu_ps(&col[h]);
-            __m256 base1 = _mm256_loadu_ps(&hiddens[h + 8]);
-            __m256 wb1 = _mm256_loadu_ps(&col[h + 8]);
-            __m256 save0 = _mm256_loadu_ps(&saved_base[h]);
-            __m256 save1 = _mm256_loadu_ps(&saved_base[h + 8]);
-            __m256 prod0 = _mm256_mul_ps(vvi, wb0);
-            __m256 prod1 = _mm256_mul_ps(vvi, wb1);
-            base0 = _mm256_add_ps(base0, prod0);
-            base1 = _mm256_add_ps(base1, prod1);
-            save0 = _mm256_add_ps(save0, prod0);
-            save1 = _mm256_add_ps(save1, prod1);
-            _mm256_storeu_ps(&hiddens[h], base0);
-            _mm256_storeu_ps(&hiddens[h + 8], base1);
-            _mm256_storeu_ps(&saved_base[h], save0);
-            _mm256_storeu_ps(&saved_base[h + 8], save1);
-        }
-        for (; h + 7 < nh; h += 8) {
-            __m256 base = _mm256_loadu_ps(&hiddens[h]);
-            __m256 wb   = _mm256_loadu_ps(&col[h]);
-            __m256 save = _mm256_loadu_ps(&saved_base[h]);
-            __m256 prod = _mm256_mul_ps(vvi, wb);
-            base = _mm256_add_ps(base, prod);
-            save = _mm256_add_ps(save, prod);
-            _mm256_storeu_ps(&hiddens[h], base);
-            _mm256_storeu_ps(&saved_base[h], save);
-        }
-#elif defined(BGBOT_USE_NEON)
-        float32x4_t vvi = vdupq_n_f32(vi);
-        for (; h + 7 < nh; h += 8) {
-            float32x4_t base0 = vld1q_f32(&hiddens[h]);
-            float32x4_t wb0  = vld1q_f32(&col[h]);
-            float32x4_t wb1  = vld1q_f32(&col[h + 4]);
-            float32x4_t base1 = vld1q_f32(&hiddens[h + 4]);
-            float32x4_t save0 = vld1q_f32(&saved_base[h]);
-            float32x4_t save1 = vld1q_f32(&saved_base[h + 4]);
-            base0 = vfmaq_f32(base0, vvi, wb0);
-            base1 = vfmaq_f32(base1, vvi, wb1);
-            save0 = vfmaq_f32(save0, vvi, wb0);
-            save1 = vfmaq_f32(save1, vvi, wb1);
-            vst1q_f32(&hiddens[h], base0);
-            vst1q_f32(&hiddens[h + 4], base1);
-            vst1q_f32(&saved_base[h], save0);
-            vst1q_f32(&saved_base[h + 4], save1);
-        }
-#endif
-        for (; h < nh; ++h) {
-            const float v = vi * col[h];
-            hiddens[h] += v;
-            saved_base[h] += v;
-        }
     }
 
     // Apply sigmoid to hidden layer
@@ -811,19 +731,12 @@ std::array<float, NN_OUTPUTS> NeuralNetwork::forward_save_base(
         int h = 0;
 #if defined(BGBOT_USE_AVX2)
         for (; h + 7 < nh; h += 8) {
-            __m256 v = _mm256_loadu_ps(&hiddens[h]);
+            __m256 v = _mm256_loadu_ps(&saved_base[h]);
             _mm256_storeu_ps(&hiddens[h], sigmoid256_ps(v));
-        }
-#elif defined(BGBOT_USE_NEON)
-        // Two 4-wide stores per iteration rather than a 4-wide loop, so the
-        // tail left to fast_sigmoid() below is the SAME tail AVX2 leaves.
-        for (; h + 7 < nh; h += 8) {
-            vst1q_f32(&hiddens[h],     sigmoid_ps_neon(vld1q_f32(&hiddens[h])));
-            vst1q_f32(&hiddens[h + 4], sigmoid_ps_neon(vld1q_f32(&hiddens[h + 4])));
         }
 #endif
         for (; h < nh; ++h) {
-            hiddens[h] = fast_sigmoid(hiddens[h]);
+            hiddens[h] = fast_sigmoid(saved_base[h]);
         }
     }
 
@@ -899,47 +812,106 @@ std::array<float, NN_OUTPUTS> NeuralNetwork::forward_save_base(
 std::array<float, NN_OUTPUTS> NeuralNetwork::forward_from_base(
     const float* inputs, const float* saved_base, const float* saved_inputs) const
 {
-    ensure_transposed_weights();
-
-    const int nh = n_hidden_;
     const int ni = n_inputs_;
-    const int hid_stride = nh + 1;
-
-    // Copy saved pre-sigmoid hidden sums, then apply input deltas
-    float hiddens_stack[512];
-    std::vector<float> hiddens_heap;
-    float* hiddens;
-    if (nh <= 512) {
-        hiddens = hiddens_stack;
-    } else {
-        hiddens_heap.resize(nh);
-        hiddens = hiddens_heap.data();
-    }
-
-    std::memcpy(hiddens, saved_base, nh * sizeof(float));
-
     // Collect changed inputs into a compact list.
     // In backgammon, a move typically changes 4-12 of 196/244 inputs.
-    int delta_indices[64];
-    float delta_vals[64];
+    int delta_indices[INPUT_DELTA_LIMIT];
+    float delta_vals[INPUT_DELTA_LIMIT];
     int n_deltas = 0;
 
-    for (int i = 0; i < ni; ++i) {
-        float d = inputs[i] - saved_inputs[i];
-        if (d != 0.0f && n_deltas < 64) {
-            delta_indices[n_deltas] = i;
-            delta_vals[n_deltas] = d;
-            n_deltas++;
+    int i = 0;
+#if defined(BGBOT_USE_AVX2)
+    for (; i + 7 < ni && n_deltas < INPUT_DELTA_LIMIT; i += 8) {
+        const __m256 current = _mm256_loadu_ps(inputs + i);
+        const __m256 previous = _mm256_loadu_ps(saved_inputs + i);
+        const __m256 delta = _mm256_sub_ps(current, previous);
+        unsigned mask = _mm256_movemask_ps(_mm256_cmp_ps(delta, _mm256_setzero_ps(), _CMP_NEQ_UQ));
+        while (mask && n_deltas < INPUT_DELTA_LIMIT) {
+#if defined(_MSC_VER)
+            unsigned long lane;
+            _BitScanForward(&lane, mask);
+#else
+            const int lane = __builtin_ctz(mask);
+#endif
+            delta_indices[n_deltas] = i + lane;
+            delta_vals[n_deltas++] = inputs[i + lane] - saved_inputs[i + lane];
+            mask &= mask - 1;
         }
     }
+#endif
+    for (; i < ni && n_deltas < INPUT_DELTA_LIMIT; ++i) {
+        const float d = inputs[i] - saved_inputs[i];
+        if (d != 0.0f) {
+            delta_indices[n_deltas] = i;
+            delta_vals[n_deltas++] = d;
+        }
+    }
+
+    // The sparse list may have filled before the last changed input. Use
+    // the complete input vector for such widely separated candidates.
+    if (n_deltas == INPUT_DELTA_LIMIT) return forward(inputs);
+
+    return forward_with_deltas(saved_base, delta_indices, delta_vals, n_deltas);
+}
+
+std::array<float, NN_OUTPUTS> NeuralNetwork::forward_board_from_base(
+    const Board& board, const Board& base, const float* saved_hidden, const float* saved_inputs,
+    bool save_checker_tactics) const {
+    const bool tesauro = n_inputs_ == TESAURO_INPUTS;
+    if (!tesauro && n_inputs_ != EXTENDED_CONTACT_INPUTS)
+        throw std::invalid_argument("Board inference requires Tesauro or extended contact inputs");
+    int indices[INPUT_DELTA_LIMIT];
+    float values[INPUT_DELTA_LIMIT];
+    const int count = board_input_deltas(board, base, saved_inputs, tesauro, indices, values, save_checker_tactics);
+    if (count == INPUT_DELTA_LIMIT) {
+        if (tesauro) return forward(compute_tesauro_inputs(board));
+        return forward(compute_extended_contact_inputs(board).data());
+    }
+    return forward_with_deltas(saved_hidden, indices, values, count);
+}
+
+static void activate_hidden_deltas(const float* weights, const float* saved_base, int nh,
+                                   const int* delta_indices, const float* delta_vals, int n_deltas,
+                                   float* hiddens) {
+    std::memcpy(hiddens, saved_base, nh * sizeof(float));
 
     // Apply deltas using transposed weight matrix for contiguous column access.
     // hidden_weights_T_[col * nh + h] gives the weight for hidden node h, input col.
     // This avoids the strided column extraction step entirely.
-    for (int d = 0; d < n_deltas; ++d) {
+    int d = 0;
+#if defined(BGBOT_USE_AVX2)
+    // Retain one hidden tile in registers across four successive deltas.
+    // The per-hidden-unit FMA sequence stays in original input order.
+    for (; d + 3 < n_deltas; d += 4) {
+        const float* w0 = weights + delta_indices[d] * nh;
+        const float* w1 = weights + delta_indices[d + 1] * nh;
+        const float* w2 = weights + delta_indices[d + 2] * nh;
+        const float* w3 = weights + delta_indices[d + 3] * nh;
+        const __m256 v0 = _mm256_set1_ps(delta_vals[d]);
+        const __m256 v1 = _mm256_set1_ps(delta_vals[d + 1]);
+        const __m256 v2 = _mm256_set1_ps(delta_vals[d + 2]);
+        const __m256 v3 = _mm256_set1_ps(delta_vals[d + 3]);
+        int h = 0;
+        for (; h + 7 < nh; h += 8) {
+            __m256 z = _mm256_loadu_ps(hiddens + h);
+            z = _mm256_fmadd_ps(v0, _mm256_loadu_ps(w0 + h), z);
+            z = _mm256_fmadd_ps(v1, _mm256_loadu_ps(w1 + h), z);
+            z = _mm256_fmadd_ps(v2, _mm256_loadu_ps(w2 + h), z);
+            z = _mm256_fmadd_ps(v3, _mm256_loadu_ps(w3 + h), z);
+            _mm256_storeu_ps(hiddens + h, z);
+        }
+        for (; h < nh; ++h) {
+            hiddens[h] += delta_vals[d] * w0[h];
+            hiddens[h] += delta_vals[d + 1] * w1[h];
+            hiddens[h] += delta_vals[d + 2] * w2[h];
+            hiddens[h] += delta_vals[d + 3] * w3[h];
+        }
+    }
+#endif
+    for (; d < n_deltas; ++d) {
         const int col = delta_indices[d];
         const float dv = delta_vals[d];
-        const float* col_weights = &hidden_weights_T_[col * nh];
+        const float* col_weights = weights + col * nh;
 
         // Apply: hiddens[h] += dv * col_weights[h] using SIMD FMA
         int h = 0;
@@ -993,17 +965,39 @@ std::array<float, NN_OUTPUTS> NeuralNetwork::forward_from_base(
             __m256 v = _mm256_loadu_ps(&hiddens[h]);
             _mm256_storeu_ps(&hiddens[h], sigmoid256_ps(v));
         }
-#elif defined(BGBOT_USE_NEON)
-        // Two 4-wide stores per iteration rather than a 4-wide loop, so the
-        // tail left to fast_sigmoid() below is the SAME tail AVX2 leaves.
-        for (; h + 7 < nh; h += 8) {
-            vst1q_f32(&hiddens[h],     sigmoid_ps_neon(vld1q_f32(&hiddens[h])));
-            vst1q_f32(&hiddens[h + 4], sigmoid_ps_neon(vld1q_f32(&hiddens[h + 4])));
-        }
 #endif
         for (; h < nh; ++h) {
             hiddens[h] = fast_sigmoid(hiddens[h]);
         }
+    }
+}
+
+std::array<float, NN_OUTPUTS> NeuralNetwork::forward_with_deltas(
+    const float* saved_base, const int* delta_indices, const float* delta_vals, int n_deltas) const {
+    ensure_transposed_weights();
+
+    const int nh = n_hidden_;
+    const int hid_stride = nh + 1;
+
+    // Copy saved pre-sigmoid hidden sums, then apply input deltas
+    float hiddens_stack[512];
+    std::vector<float> hiddens_heap;
+    float* hiddens;
+    if (nh <= 512) {
+        hiddens = hiddens_stack;
+    } else {
+        hiddens_heap.resize(nh);
+        hiddens = hiddens_heap.data();
+    }
+
+    const float* weights = hidden_weights_T_.data();
+#if defined(BGBOT_WIDE_DELTA)
+    if ((nh % 16 == 0) && __builtin_cpu_supports("avx512f")) {
+        activate_wide_deltas(saved_base, weights, nh, delta_indices, delta_vals, n_deltas, hiddens);
+    } else
+#endif
+    {
+        activate_hidden_deltas(weights, saved_base, nh, delta_indices, delta_vals, n_deltas, hiddens);
     }
 
     // Output layer with SIMD
@@ -2090,8 +2084,12 @@ GamePlanPairStrategy::GamePlanPairStrategy(
 {
     // Prebuild transposed weights for thread-safe concurrent evaluation
     // (forward_from_base builds this lazily and is not synchronized).
-    for (auto& nn : nns_) {
-        if (nn) nn->ensure_transposed_weights();
+    for (int i = 0; i < NUM_PAIR_NNS; ++i) {
+        if (!nns_[i]) continue;
+        const int width = i == 0 ? TESAURO_INPUTS : EXTENDED_CONTACT_INPUTS;
+        if (nns_[i]->n_inputs() > width)
+            throw std::invalid_argument("Pair network input width exceeds its slot encoding");
+        nns_[i]->ensure_transposed_weights();
     }
 }
 
@@ -2493,26 +2491,241 @@ inline float backgame_blend_weight(int anchors, int bg_pips) {
     }
     return base * (0.5f + 0.5f * ramp);
 }
+
+// Category from the backgame side's anchor depths (depth d = an anchor on the
+// opponent's d-point, d in 1..6; bit d of `mask` set when held). Exactly two
+// anchors map by their pair — {1,2},{1,3},{2,3} deep; {3,4},{3,5},{4,5} (and
+// any pair no deeper than the 3-point) double-anchor; the rest middle. Three
+// or more anchors are DEEP when at least two sit on the 1/2/3 points and
+// MIDDLE otherwise — never DOUBLE_ANCHOR.
+inline BackgameCategory category_from_anchor_mask(int mask) {
+    int n = 0, deep = 0, min_depth = 7;
+    for (int d = 1; d <= 6; ++d) {
+        if (mask & (1 << d)) {
+            ++n;
+            if (d <= 3) ++deep;
+            if (d < min_depth) min_depth = d;
+        }
+    }
+    if (n < 2) return BackgameCategory::NONE;
+    if (deep >= 2) return BackgameCategory::DEEP;
+    if (n == 2 && min_depth >= 3) return BackgameCategory::DOUBLE_ANCHOR;
+    return BackgameCategory::MIDDLE;
+}
+
+// Stage 9's backgame detection (see select_nn_idx below — the two MUST agree),
+// returning the backgame side's anchor-depth mask, or NONE. `player_gp` /
+// `opponent_gp` are the precomputed plans, with the opponent's PURERACE
+// already coerced to RACING as select_nn_idx does.
+BackgameCategory backgame_category_given_plans(
+    const Board& board, GamePlan player_gp, GamePlan opponent_gp,
+    int player_pips, int opp_pips)
+{
+    if (player_gp == GamePlan::ANCHORING && opponent_gp == GamePlan::RACING) {
+        if (player_pips > opp_pips) {
+            int mask = 0;
+            for (int pt = 19; pt <= 24; ++pt)
+                if (board[pt] >= 2) mask |= 1 << (25 - pt);
+            return category_from_anchor_mask(mask);
+        }
+    }
+    if (player_gp == GamePlan::RACING && opponent_gp == GamePlan::ANCHORING) {
+        if (opp_pips > player_pips) {
+            int mask = 0;
+            for (int pt = 1; pt <= 6; ++pt)
+                if (board[pt] <= -2) mask |= 1 << pt;
+            return category_from_anchor_mask(mask);
+        }
+    }
+    return BackgameCategory::NONE;
+}
 }  // namespace
+
+BackgameCategory backgame_category(const Board& board) {
+    if (is_race(board)) return BackgameCategory::NONE;
+    const auto [p1, p2] = pip_counts(board);
+    const auto player_gp = classify_contact_game_plan(board, p1, p2);
+    const auto opponent_gp = classify_contact_game_plan(flip(board), p2, p1);
+    return backgame_category_given_plans(board, player_gp, opponent_gp, p1, p2);
+}
+
+namespace {
+// Player 2 (negative, moving upward) is the escaper of a containment game.
+bool p2_is_escaper(const Board& b) {
+    int on_board = b[0];
+    for (int i = 1; i <= 24; ++i) if (b[i] < 0) on_board -= b[i];
+    if (15 - on_board < CONTAINMENT_E_OFF_MIN) return false;
+    int p1_max = -1;                       // highest P1 index; the bar (25) counts
+    for (int i = 1; i <= 25; ++i) if (b[i] > 0) p1_max = i;
+    int stragglers = (p1_max > 0) ? b[0] : 0;
+    for (int i = 1; i <= 18; ++i)
+        if (b[i] < 0 && p1_max > i) stragglers -= b[i];
+    return stragglers >= 1 && stragglers <= CONTAINMENT_STRAGGLERS_MAX;
+}
+
+// Player 1 (positive) holds a snake: a far-side prime with a P2 straggler
+// behind it while P2's other checkers are crunched home. A straggler counts
+// anywhere behind the prime (on the bar, or on a point below the prime's
+// lowest point), not only in P1's home board: a trapped checker that steps
+// into P1's outer board is still the same game, and routing it to another net
+// cost Sage 8 win-rate points holding the prime against GNUbg (2026-12-01).
+bool p1_holds_snake(const Board& b) {
+    int run = 0, best = 0, best_lo = 25;
+    for (int i = 13; i <= 24; ++i) {
+        run = (b[i] >= 2) ? run + 1 : 0;
+        if (run > best) { best = run; best_lo = i - run + 1; }
+    }
+    if (best < SNAKE_PRIME_MIN_POINTS) return false;
+    int straggler = b[0];                  // P2 bar, or P2 checkers behind the prime
+    for (int i = 1; i < best_lo; ++i) if (b[i] < 0) straggler -= b[i];
+    if (straggler < 1) return false;
+    int home = 0;
+    for (int i = 19; i <= 24; ++i) if (b[i] < 0) home -= b[i];
+    return home >= SNAKE_MIN_HOME;
+}
+}  // namespace
+
+bool containment_category(const Board& board) {
+    return p2_is_escaper(board) || p2_is_escaper(flip(board));
+}
+
+bool snake_category(const Board& board) {
+    return p1_holds_snake(board) || p1_holds_snake(flip(board));
+}
+
+namespace {
+// Player 1 plays a massive back game (scripts/backgame_benchmark.py
+// _massive_p1_holder): behind in pips with >= MASSIVE_ALT_ANCHORS anchors in
+// the opponent's home board, or >= MASSIVE_MIN_ANCHORS anchors and
+// >= MASSIVE_BACK_MIN checkers back (opponent's home board + bar).
+bool p1_has_massive_structure(const Board& b) {
+    int anchors = 0, back = b[25];
+    for (int i = 19; i <= 24; ++i) {
+        if (b[i] >= 2) ++anchors;
+        if (b[i] > 0) back += b[i];
+    }
+    return anchors >= MASSIVE_MIN_ANCHORS && (anchors >= MASSIVE_ALT_ANCHORS || back >= MASSIVE_BACK_MIN);
+}
+}  // namespace
+
+bool massive_category(const Board& board) {
+    // Disjoint from the two more specific regions: a late containment game
+    // and a snake both read as "many checkers back" but are their own games.
+    if (containment_category(board) || snake_category(board)) return false;
+    const auto [p1, p2] = pip_counts(board);
+    return (p1 > p2 && p1_has_massive_structure(board)) ||
+           (p2 > p1 && p1_has_massive_structure(flip(board)));
+}
+
+static BackgamePhase backgame_phase(const Board& board, int p1_pips, int p2_pips) {
+    int a1 = 0, a2 = 0;
+    for (int pt = 19; pt <= 24; ++pt) if (board[pt] >= 2) ++a1;
+    for (int pt = 1; pt <= 6; ++pt) if (board[pt] <= -2) ++a2;
+
+    // Which side is the holder B: two or more anchors and behind on pips.
+    // A single-anchor fallback was tried and rejected (2026-09-02): it routed
+    // 3,927 ordinary money decisions — hit a blot while holding one anchor —
+    // to the containment NN and cost +0.75 PR on the money benchmark, while
+    // the two-anchor subset carried the whole folder gain at no money cost.
+    bool holder_p1;
+    if (a1 >= 2 && p1_pips > p2_pips) holder_p1 = true;
+    else if (a2 >= 2 && p2_pips > p1_pips) holder_p1 = false;
+    else return BackgamePhase::NONE;
+
+    int r_bar, r_in_b_home, r_on_board, r_home;
+    if (holder_p1) {
+        r_bar = board[0];
+        r_in_b_home = r_on_board = r_home = 0;
+        for (int pt = 1; pt <= 24; ++pt) {
+            if (board[pt] >= 0) continue;
+            r_on_board -= board[pt];
+            if (pt <= 6) r_in_b_home -= board[pt];
+            if (pt >= 19) r_home -= board[pt];
+        }
+        r_on_board += board[0];
+    } else {
+        r_bar = board[25];
+        r_in_b_home = r_on_board = r_home = 0;
+        for (int pt = 1; pt <= 24; ++pt) {
+            if (board[pt] <= 0) continue;
+            r_on_board += board[pt];
+            if (pt >= 19) r_in_b_home += board[pt];
+            if (pt <= 6) r_home += board[pt];
+        }
+        r_on_board += board[25];
+    }
+    const int r_off = 15 - r_on_board;
+    const int stragglers = r_bar + r_in_b_home;
+    if (stragglers >= 1)
+        return r_off <= 2 ? BackgamePhase::EARLY_CONTAINMENT
+                          : BackgamePhase::LATE_CONTAINMENT;
+    if (r_home >= 10 || r_off >= 1) return BackgamePhase::BEAR_IN;
+    return BackgamePhase::WAITING;
+}
+
+BackgamePhase backgame_phase(const Board& board) {
+    const auto [p1, p2] = pip_counts(board);
+    return backgame_phase(board, p1, p2);
+}
 
 BackgameAwarePairStrategy::BackgameAwarePairStrategy(
     const std::vector<std::string>& weight_paths,
-    const std::vector<int>& hidden_sizes)
+    const std::vector<int>& hidden_sizes,
+    bool phase_containment, CubeVigModel cube_vig)
+    : cube_vig_(cube_vig)
 {
+    if (cube_vig != CubeVigModel::Janowski && !phase_containment)
+        throw std::invalid_argument("Fitted cube vig requires a phased S11 strategy");
     const int n = static_cast<int>(weight_paths.size());
-    if ((n != NUM_BACKGAME_PAIR_NNS && n != NUM_BACKGAME_PAIR_NNS_HYBRID) ||
-        static_cast<int>(hidden_sizes.size()) != n) {
+    if (phase_containment) {
+        if ((n != NUM_BACKGAME_PAIR_NNS_PHASED &&
+             n != NUM_BACKGAME_PAIR_NNS_PHASED_SNAKE &&
+             n != NUM_BACKGAME_PAIR_NNS_PHASED_MASSIVE) ||
+            static_cast<int>(hidden_sizes.size()) != n) {
+            throw std::runtime_error(
+                "Phased BackgameAwarePairStrategy requires " +
+                std::to_string(NUM_BACKGAME_PAIR_NNS_PHASED) + ", " +
+                std::to_string(NUM_BACKGAME_PAIR_NNS_PHASED_SNAKE) + " or " +
+                std::to_string(NUM_BACKGAME_PAIR_NNS_PHASED_MASSIVE) +
+                " weight paths and matching hidden sizes, got " +
+                std::to_string(weight_paths.size()) + "/" +
+                std::to_string(hidden_sizes.size()));
+        }
+    } else if ((n != NUM_BACKGAME_PAIR_NNS && n != NUM_BACKGAME_PAIR_NNS_HYBRID &&
+                n != NUM_BACKGAME_PAIR_NNS_CATEGORIZED) ||
+               static_cast<int>(hidden_sizes.size()) != n) {
         throw std::runtime_error(
             "BackgameAwarePairStrategy requires " +
-            std::to_string(NUM_BACKGAME_PAIR_NNS) + " or " +
+            std::to_string(NUM_BACKGAME_PAIR_NNS) + ", " +
+            std::to_string(NUM_BACKGAME_PAIR_NNS_CATEGORIZED) + " or " +
             std::to_string(NUM_BACKGAME_PAIR_NNS_HYBRID) +
             " weight paths and matching hidden sizes, got " +
             std::to_string(weight_paths.size()) + "/" +
             std::to_string(hidden_sizes.size()));
     }
-    blended_backgame_ = (n == NUM_BACKGAME_PAIR_NNS_HYBRID);
+    phase_containment_ = phase_containment;
+    snake_ = phase_containment && (n == NUM_BACKGAME_PAIR_NNS_PHASED_SNAKE ||
+                                   n == NUM_BACKGAME_PAIR_NNS_PHASED_MASSIVE);
+    massive_ = phase_containment && (n == NUM_BACKGAME_PAIR_NNS_PHASED_MASSIVE);
+    // Root routing defaults to the snake net alone (on both the 23- and the
+    // 24-NN layouts): the massive net is NOT pinned, because it values the
+    // non-massive positions below a massive root worse than per-node routing
+    // does (measured 2026-09-05: neighbourhood ER 30.0 vs 25.9, and the
+    // massive folder no better at 2/3-ply pinned than per-node). The
+    // BGSAGE_NO_ROOT_ROUTING environment variable disables root routing
+    // process-wide (A/B scoring: the cube path builds its strategy inside
+    // C++, out of reach of the Python set_root_pinned control).
+    if (snake_ && !std::getenv("BGSAGE_NO_ROOT_ROUTING")) root_pinned_ = {22};
+    blended_backgame_ = !phase_containment && (n == NUM_BACKGAME_PAIR_NNS_HYBRID);
+    categorized_backgame_ = phase_containment || (n == NUM_BACKGAME_PAIR_NNS_CATEGORIZED);
     nns_.resize(n);
     for (int i = 0; i < n; ++i) {
+        if (i == 0 && weight_paths[0].size() >= 5 &&
+            weight_paths[0].compare(weight_paths[0].size() - 5, 5, ".hnfl") == 0) {
+            hybrid_race_ = std::make_shared<HybridNNUENet>();
+            hybrid_race_->load(weight_paths[0]);
+            continue;
+        }
         int n_inputs = (i == 0) ? TESAURO_INPUTS : EXTENDED_CONTACT_INPUTS;
         nns_[i] = std::make_shared<NeuralNetwork>(hidden_sizes[i], n_inputs);
         if (!nns_[i]->load_weights(weight_paths[i]))
@@ -2523,17 +2736,43 @@ BackgameAwarePairStrategy::BackgameAwarePairStrategy(
     }
 }
 
+int BackgameAwarePairStrategy::root_pin_for(const Board& root) const {
+    if (root_pinned_.empty()) return -1;
+    const int idx = select_nn_idx(root);
+    for (int p : root_pinned_) if (p == idx) return idx;
+    return -1;
+}
+
 int BackgameAwarePairStrategy::select_nn_idx(const Board& board) const {
-    GamePlan player_gp = classify_game_plan(board);
-    if (player_gp == GamePlan::PURERACE) return 0;
-    GamePlan opponent_gp = classify_game_plan(flip(board));
-    if (opponent_gp == GamePlan::PURERACE) {
-        opponent_gp = GamePlan::RACING;
+    if (is_race(board)) return 0;
+    const Board opponent = flip(board);
+    if (snake_ && (p1_holds_snake(board) || p1_holds_snake(opponent))) return 22;
+    if (phase_containment_ && (p2_is_escaper(board) || p2_is_escaper(opponent))) return 21;
+    const auto [player_pips, opp_pips] = pip_counts(board);
+    if (massive_ && ((player_pips > opp_pips && p1_has_massive_structure(board)) ||
+                     (opp_pips > player_pips && p1_has_massive_structure(opponent)))) return 23;
+    const GamePlan player_gp = classify_contact_game_plan(board, player_pips, opp_pips);
+    const GamePlan opponent_gp = classify_contact_game_plan(opponent, opp_pips, player_pips);
+
+    // Stage 11 (20 NNs): the same detection as below, but the backgame NN is
+    // picked by the backgame's CATEGORY — 17 deep, 18 middle, 19 double-anchor
+    // — the same NN whichever side holds it.
+    if (categorized_backgame_) {
+        BackgameCategory cat =
+            backgame_category_given_plans(board, player_gp, opponent_gp, player_pips, opp_pips);
+        if (cat != BackgameCategory::NONE)
+            return 17 + static_cast<int>(cat);
+        // Phased layout: a containment position the plan-pair gate rejected
+        // (the racer's block reads as priming, or the holder's) goes to the
+        // early-containment NN instead of the standard pair net.
+        if (phase_containment_ &&
+            backgame_phase(board, player_pips, opp_pips) == BackgamePhase::EARLY_CONTAINMENT)
+            return 20;
+        return 1 + game_plan_pair_index(player_gp, opponent_gp);
     }
 
     // Player back game: (anchoring, racing) + player behind + 2+ anchors in opp home
     if (player_gp == GamePlan::ANCHORING && opponent_gp == GamePlan::RACING) {
-        auto [player_pips, opp_pips] = pip_counts(board);
         if (player_pips > opp_pips) {
             int anchors = 0, back = board[25];
             for (int pt = 19; pt <= 24; ++pt) {
@@ -2551,7 +2790,6 @@ int BackgameAwarePairStrategy::select_nn_idx(const Board& board) const {
 
     // Opponent back game: (racing, anchoring) + opp behind + 2+ opp anchors in player home
     if (player_gp == GamePlan::RACING && opponent_gp == GamePlan::ANCHORING) {
-        auto [player_pips, opp_pips] = pip_counts(board);
         if (opp_pips > player_pips) {
             int opp_anchors = 0, opp_back = board[0];
             for (int pt = 1; pt <= 6; ++pt) {
@@ -2594,34 +2832,32 @@ std::array<float, NN_OUTPUTS> BackgameAwarePairStrategy::blended_backgame_probs(
 }
 
 double BackgameAwarePairStrategy::evaluate_with_nn(const Board& board, int nn_idx) const {
-    if (nn_idx >= NUM_BACKGAME_PAIR_NNS_HYBRID)
-        return NeuralNetwork::compute_equity(
-            blended_backgame_probs(board, nn_idx == BLENDED_PLAYER_BG_IDX));
-    const auto& nn = *nns_[nn_idx];
-    if (nn_idx == 0) {
-        auto inputs = compute_tesauro_inputs(board);
-        auto outputs = nn.forward(inputs);
-        return NeuralNetwork::compute_equity(outputs);
-    } else {
-        auto inputs = compute_extended_contact_inputs(board);
-        auto outputs = nn.forward(inputs.data());
-        return NeuralNetwork::compute_equity(outputs);
-    }
+    return NeuralNetwork::compute_equity(probs_with_nn(board, nn_idx));
 }
 
 std::array<float, NN_OUTPUTS> BackgameAwarePairStrategy::probs_with_nn(
     const Board& board, int nn_idx) const
 {
-    if (nn_idx >= NUM_BACKGAME_PAIR_NNS_HYBRID)
+    if (nn_idx >= BLENDED_SENTINEL_BASE)
         return blended_backgame_probs(board, nn_idx == BLENDED_PLAYER_BG_IDX);
+    if (nn_idx == 0 && hybrid_race_) {
+        auto probs = hybrid_race_->forward_board(board);
+        bound_nn_probs(probs, board);
+        return probs;
+    }
     const auto& nn = *nns_[nn_idx];
+    std::array<float, NN_OUTPUTS> probs;
     if (nn_idx == 0) {
         auto inputs = compute_tesauro_inputs(board);
-        return nn.forward(inputs);
+        probs = nn.forward(inputs);
     } else {
         auto inputs = compute_extended_contact_inputs(board);
-        return nn.forward(inputs.data());
+        if (cube_vig_ == CubeVigModel::BranchNet)
+            remember_checker_contact_inputs(board, inputs.data()+96, inputs.data()+218);
+        probs = nn.forward(inputs.data());
     }
+    bound_nn_probs(probs, board);
+    return probs;
 }
 
 double BackgameAwarePairStrategy::evaluate(const Board& board, bool /*pre_move_is_race*/) const {
@@ -2650,7 +2886,13 @@ int BackgameAwarePairStrategy::best_move_index(const std::vector<Board>& candida
                                                 bool pre_move_is_race) const {
     int nn_idx = pre_move_is_race ? 0 : 6;  // fallback: purerace or att_att
     const int n = static_cast<int>(candidates.size());
-    if (n == 1) return 0;
+    if (n <= 1) return 0;
+    if (nn_idx == 0 && hybrid_race_) {
+        double eqs_stack[128];
+        std::vector<double> eqs_heap;
+        double* eqs = (n <= 128) ? eqs_stack : (eqs_heap.resize(n), eqs_heap.data());
+        return batch_evaluate_candidates_equity(candidates, candidates[0], eqs);
+    }
 
     double best_val = -1e30;
     int best_idx = 0;
@@ -2666,8 +2908,14 @@ int BackgameAwarePairStrategy::best_move_index(const std::vector<Board>& candida
 int BackgameAwarePairStrategy::best_move_index(const std::vector<Board>& candidates,
                                                 const Board& pre_move_board) const {
     const int n = static_cast<int>(candidates.size());
-    if (n == 1) return 0;
+    if (n <= 1) return 0;
     int nn_idx = select_nn_idx(pre_move_board);
+    if (nn_idx == 0 && hybrid_race_) {
+        double eqs_stack[128];
+        std::vector<double> eqs_heap;
+        double* eqs = (n <= 128) ? eqs_stack : (eqs_heap.resize(n), eqs_heap.data());
+        return batch_evaluate_candidates_equity(candidates, pre_move_board, eqs);
+    }
 
     double best_val = -1e30;
     int best_idx = 0;
@@ -2717,10 +2965,41 @@ int BackgameAwarePairStrategy::batch_evaluate_candidates_equity(
     }
 
     int nn_idx = select_nn_idx(pre_move_board);
-    if (nn_idx >= NUM_BACKGAME_PAIR_NNS_HYBRID) {
+    if (nn_idx >= BLENDED_SENTINEL_BASE) {
         // Blended backgame: candidates cannot share a delta-eval base (each
         // gets its own pip-ramped mix), so use the plain per-candidate loop.
         return evaluate_candidates_equity(candidates, pre_move_board, equities);
+    }
+    if (nn_idx == 0 && hybrid_race_) {
+        struct HybridTls {
+            const HybridNNUENet* net = nullptr;
+            Board base{};
+            alignas(32) float stem[512];
+            alignas(32) float inp[16];
+        };
+        static thread_local HybridTls htls;
+        if (htls.net != hybrid_race_.get() || htls.base != pre_move_board) {
+            hybrid_race_->save_stem_base(pre_move_board, htls.stem, htls.inp);
+            htls.base = pre_move_board;
+            htls.net = hybrid_race_.get();
+        }
+        double best_val = -1e30;
+        int best_idx = 0;
+        for (int i = 0; i < n; ++i) {
+            GameResult result = check_game_over(candidates[i]);
+            double val;
+            if (result != GameResult::NOT_OVER) {
+                val = terminal_equity(result);
+            } else {
+                auto out = hybrid_race_->forward_board_delta(
+                    candidates[i], htls.base, htls.stem, htls.inp);
+                bound_nn_probs(out, candidates[i]);
+                val = NeuralNetwork::compute_equity(out);
+            }
+            equities[i] = val;
+            if (val > best_val) { best_val = val; best_idx = i; }
+        }
+        return best_idx;
     }
     const auto& nn = *nns_[nn_idx];
     const int ni = nn.n_inputs();
@@ -2758,19 +3037,17 @@ int BackgameAwarePairStrategy::batch_evaluate_candidates_equity(
         auto inp = compute_extended_contact_inputs(candidates[nn_indices[0]]);
         out0 = nn.forward_save_base(inp.data(), saved_base.data(), saved_inputs.data());
     }
+    bound_nn_probs(out0, candidates[nn_indices[0]]);
     double val0 = NeuralNetwork::compute_equity(out0);
     equities[nn_indices[0]] = val0;
     if (val0 > best_val) { best_val = val0; best_idx = nn_indices[0]; }
 
     std::array<float, NUM_OUTPUTS> out;
     for (int j = 1; j < nn_count; ++j) {
-        if (is_pr) {
-            auto inp = compute_tesauro_inputs(candidates[nn_indices[j]]);
-            out = nn.forward_from_base(inp.data(), saved_base.data(), saved_inputs.data());
-        } else {
-            auto inp = compute_extended_contact_inputs(candidates[nn_indices[j]]);
-            out = nn.forward_from_base(inp.data(), saved_base.data(), saved_inputs.data());
-        }
+        out = nn.forward_board_from_base(
+            candidates[nn_indices[j]], candidates[nn_indices[0]],
+            saved_base.data(), saved_inputs.data());
+        bound_nn_probs(out, candidates[nn_indices[j]]);
         double val = NeuralNetwork::compute_equity(out);
         equities[nn_indices[j]] = val;
         if (val > best_val) { best_val = val; best_idx = nn_indices[j]; }
@@ -2800,7 +3077,7 @@ int BackgameAwarePairStrategy::batch_evaluate_candidates_equity_probs(
     }
 
     int nn_idx = select_nn_idx(pre_move_board);
-    if (nn_idx >= NUM_BACKGAME_PAIR_NNS_HYBRID) {
+    if (nn_idx >= BLENDED_SENTINEL_BASE) {
         // Blended backgame: no shared delta-eval base; plain per-candidate loop.
         double bv = -1e30;
         int bi = 0;
@@ -2816,6 +3093,37 @@ int BackgameAwarePairStrategy::batch_evaluate_candidates_equity_probs(
             if (equities[i] > bv) { bv = equities[i]; bi = i; }
         }
         return bi;
+    }
+    if (nn_idx == 0 && hybrid_race_) {
+        struct HybridTls {
+            const HybridNNUENet* net = nullptr;
+            Board base{};
+            alignas(32) float stem[512];
+            alignas(32) float inp[16];
+        };
+        static thread_local HybridTls htls;
+        if (htls.net != hybrid_race_.get() || htls.base != pre_move_board) {
+            hybrid_race_->save_stem_base(pre_move_board, htls.stem, htls.inp);
+            htls.base = pre_move_board;
+            htls.net = hybrid_race_.get();
+        }
+        double best_val = -1e30;
+        int best_idx = 0;
+        for (int i = 0; i < n; ++i) {
+            GameResult result = check_game_over(candidates[i]);
+            if (result != GameResult::NOT_OVER) {
+                probs_out[i] = terminal_probs(result);
+                equities[i] = terminal_equity(result);
+            } else {
+                auto out = hybrid_race_->forward_board_delta(
+                    candidates[i], htls.base, htls.stem, htls.inp);
+                bound_nn_probs(out, candidates[i]);
+                probs_out[i] = out;
+                equities[i] = NeuralNetwork::compute_equity(out);
+            }
+            if (equities[i] > best_val) { best_val = equities[i]; best_idx = i; }
+        }
+        return best_idx;
     }
     const auto& nn = *nns_[nn_idx];
     const int ni = nn.n_inputs();
@@ -2854,6 +3162,7 @@ int BackgameAwarePairStrategy::batch_evaluate_candidates_equity_probs(
         auto inp = compute_extended_contact_inputs(candidates[nn_indices[0]]);
         out0 = nn.forward_save_base(inp.data(), saved_base.data(), saved_inputs.data());
     }
+    bound_nn_probs(out0, candidates[nn_indices[0]]);
     probs_out[nn_indices[0]] = out0;
     equities[nn_indices[0]] = NeuralNetwork::compute_equity(out0);
     if (equities[nn_indices[0]] > best_val) {
@@ -2862,13 +3171,10 @@ int BackgameAwarePairStrategy::batch_evaluate_candidates_equity_probs(
 
     std::array<float, NUM_OUTPUTS> out;
     for (int j = 1; j < nn_count; ++j) {
-        if (is_pr) {
-            auto inp = compute_tesauro_inputs(candidates[nn_indices[j]]);
-            out = nn.forward_from_base(inp.data(), saved_base.data(), saved_inputs.data());
-        } else {
-            auto inp = compute_extended_contact_inputs(candidates[nn_indices[j]]);
-            out = nn.forward_from_base(inp.data(), saved_base.data(), saved_inputs.data());
-        }
+        out = nn.forward_board_from_base(
+            candidates[nn_indices[j]], candidates[nn_indices[0]],
+            saved_base.data(), saved_inputs.data());
+        bound_nn_probs(out, candidates[nn_indices[j]]);
         probs_out[nn_indices[j]] = out;
         equities[nn_indices[j]] = NeuralNetwork::compute_equity(out);
         if (equities[nn_indices[j]] > best_val) {
@@ -2901,7 +3207,7 @@ int BackgameAwarePairStrategy::batch_evaluate_candidates_best_prob(
     }
 
     int nn_idx = select_nn_idx(pre_move_board);
-    if (nn_idx >= NUM_BACKGAME_PAIR_NNS_HYBRID) {
+    if (nn_idx >= BLENDED_SENTINEL_BASE) {
         // Blended backgame: no shared delta-eval base; plain per-candidate loop.
         double bv = -1e30;
         int bi = 0;
@@ -2922,6 +3228,45 @@ int BackgameAwarePairStrategy::batch_evaluate_candidates_best_prob(
         }
         if (best_probs_out) *best_probs_out = bp;
         return bi;
+    }
+    if (nn_idx == 0 && hybrid_race_) {
+        struct HybridTls {
+            const HybridNNUENet* net = nullptr;
+            Board base{};
+            alignas(32) float stem[512];
+            alignas(32) float inp[16];
+        };
+        static thread_local HybridTls htls;
+        if (htls.net != hybrid_race_.get() || htls.base != pre_move_board) {
+            hybrid_race_->save_stem_base(pre_move_board, htls.stem, htls.inp);
+            htls.base = pre_move_board;
+            htls.net = hybrid_race_.get();
+        }
+        double best_val = -1e30;
+        int best_idx = 0;
+        std::array<float, NUM_OUTPUTS> best_probs{};
+        for (int i = 0; i < n; ++i) {
+            GameResult result = check_game_over(candidates[i]);
+            std::array<float, NUM_OUTPUTS> out;
+            double val;
+            if (result != GameResult::NOT_OVER) {
+                out = terminal_probs(result);
+                val = terminal_equity(result);
+            } else {
+                out = hybrid_race_->forward_board_delta(
+                    candidates[i], htls.base, htls.stem, htls.inp);
+                bound_nn_probs(out, candidates[i]);
+                val = NeuralNetwork::compute_equity(out);
+            }
+            if (equities) equities[i] = val;
+            if (val > best_val) {
+                best_val = val;
+                best_idx = i;
+                if (best_probs_out) best_probs = out;
+            }
+        }
+        if (best_probs_out) *best_probs_out = best_probs;
+        return best_idx;
     }
     const auto& nn = *nns_[nn_idx];
     const int ni = nn.n_inputs();
@@ -2967,6 +3312,7 @@ int BackgameAwarePairStrategy::batch_evaluate_candidates_best_prob(
         auto inp = compute_extended_contact_inputs(candidates[nn_indices[0]]);
         out0 = nn.forward_save_base(inp.data(), saved_base.data(), saved_inputs.data());
     }
+    bound_nn_probs(out0, candidates[nn_indices[0]]);
     double val0 = NeuralNetwork::compute_equity(out0);
     if (equities) equities[nn_indices[0]] = val0;
     if (val0 > best_val) {
@@ -2976,13 +3322,10 @@ int BackgameAwarePairStrategy::batch_evaluate_candidates_best_prob(
 
     std::array<float, NUM_OUTPUTS> out;
     for (int j = 1; j < nn_count; ++j) {
-        if (is_pr) {
-            auto inp = compute_tesauro_inputs(candidates[nn_indices[j]]);
-            out = nn.forward_from_base(inp.data(), saved_base.data(), saved_inputs.data());
-        } else {
-            auto inp = compute_extended_contact_inputs(candidates[nn_indices[j]]);
-            out = nn.forward_from_base(inp.data(), saved_base.data(), saved_inputs.data());
-        }
+        out = nn.forward_board_from_base(
+            candidates[nn_indices[j]], candidates[nn_indices[0]],
+            saved_base.data(), saved_inputs.data());
+        bound_nn_probs(out, candidates[nn_indices[j]]);
         double val = NeuralNetwork::compute_equity(out);
         if (equities) equities[nn_indices[j]] = val;
         if (val > best_val) {

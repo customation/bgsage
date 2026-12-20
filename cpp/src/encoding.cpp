@@ -1,9 +1,17 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 Mark Higgins
 #include "bgbot/encoding.h"
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include "bgbot/board.h"
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <numeric>
@@ -18,7 +26,10 @@ static const int anPoint[16] = {0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
 
 static int anEscapes[0x1000];
 static int anEscapes1[0x1000];
+static uint8_t back_escape_counts[6][4096];
+static int entry_losses[2][64];
 static std::once_flag escape_tables_init_flag;
+static std::atomic<bool> escape_tables_ready{false};
 
 static void compute_escape_table0() {
     for (int i = 0; i < 0x1000; i++) {
@@ -50,9 +61,32 @@ static void compute_escape_table1() {
 }
 
 void init_escape_tables() {
+    if (escape_tables_ready.load(std::memory_order_acquire)) return;
     std::call_once(escape_tables_init_flag, []() {
         compute_escape_table0();
         compute_escape_table1();
+        // The trained back-escape feature tests the 12 points immediately
+        // in front of the back checker. A longer double already escapes
+        // by its second step, so no farther blocker can change its result.
+        for (int back = 19; back <= 24; ++back) {
+            Board board{};
+            board[back] = 1;
+            for (unsigned mask = 0; mask < 4096; ++mask) {
+                for (int bit = 0; bit < 12; ++bit)
+                    board[back - 12 + bit] = (mask & (1u << bit)) ? -2 : 0;
+                back_escape_counts[back - 19][mask] = static_cast<uint8_t>(back_escapes(board));
+            }
+        }
+        for (int bar = 1; bar <= 2; ++bar) {
+            Board board{};
+            board[25] = bar;
+            for (unsigned mask = 0; mask < 64; ++mask) {
+                for (int bit = 0; bit < 6; ++bit)
+                    board[24 - bit] = (mask & (1u << bit)) ? -2 : 0;
+                entry_losses[bar - 1][mask] = enter_loss(board);
+            }
+        }
+        escape_tables_ready.store(true, std::memory_order_release);
     });
 }
 
@@ -389,6 +423,23 @@ int hitting_shots(const Board& board) {
 
 // ======================== Double Hitting Shots ========================
 
+// Distances are bounded by the board. The same pair occurs repeatedly across
+// sibling moves, so compute its double and required steps at compile time.
+struct DoubleHitPath { unsigned char die, first_steps, second_steps; };
+static constexpr auto double_hit_paths = [] {
+    std::array<std::array<DoubleHitPath, 25>, 25> paths{};
+    for (int d1 = 1; d1 <= 24; ++d1) {
+        for (int d2 = 1; d2 <= 24; ++d2) {
+            int die = std::gcd(d1, d2);
+            int first = d1 / die, second = d2 / die;
+            if (die <= 6 && first + second <= 4)
+                paths[d1][d2] = {static_cast<unsigned char>(die),
+                                 static_cast<unsigned char>(first), static_cast<unsigned char>(second)};
+        }
+    }
+    return paths;
+}();
+
 int double_hitting_shots(const Board& board) {
     // Find all opponent blots and the distances from which player checkers can hit them
     struct BlotInfo {
@@ -440,10 +491,9 @@ int double_hitting_shots(const Board& board) {
 
                     // Check doubles: if gcd divides both distances evenly and
                     // total steps < 5, it's possible with a double
-                    int g = std::gcd(d1, d2);
-                    int n1 = d1 / g;
-                    int n2 = d2 / g;
-                    if (g < 7 && n1 + n2 < 5) {
+                    const auto path = double_hit_paths[d1][d2];
+                    if (path.die) {
+                        int g = path.die, n1 = path.first_steps, n2 = path.second_steps;
                         // Check intermediate points aren't blocked
                         bool blocked = false;
                         for (int m = 1; m < n1; ++m) {
@@ -1384,28 +1434,28 @@ static int timing_fast(const Board& board, int opp_back) {
     return t;
 }
 
-static float acontainment_fast(const int player_hb[25], int opp_back) {
+static float acontainment_fast(unsigned player_blocks, int opp_back) {
     int gnubg_nOppBack = opp_back > 0 ? opp_back - 1 : -1;
 
     int n = 36;
     int limit = (gnubg_nOppBack >= 0) ? 24 - gnubg_nOppBack : 24;
     for (int gnubg_i = 15; gnubg_i < limit; ++gnubg_i) {
-        int j = escapes(player_hb, gnubg_i);
+        int j = anEscapes[(player_blocks >> (24 - gnubg_i)) & 4095];
         if (j < n) n = j;
     }
-    return (36.0f - n) / 36.0f;
+    return 36.0f - n;
 }
 
-static float containment_fast(const int player_hb[25]) {
+static float containment_fast(unsigned player_blocks) {
     int n = 36;
     for (int gnubg_i = 15; gnubg_i < 24; ++gnubg_i) {
-        int j = escapes(player_hb, gnubg_i);
+        int j = anEscapes[(player_blocks >> (24 - gnubg_i)) & 4095];
         if (j < n) n = j;
     }
-    return (36.0f - n) / 36.0f;
+    return 36.0f - n;
 }
 
-static int mobility_fast(const Board& board, const int opp_hb[25]) {
+static int mobility_fast(const Board& board, unsigned opp_blocks) {
     int n = 0;
     for (int gnubg_i = 6; gnubg_i < 25; ++gnubg_i) {
         int our_pt = gnubg_i + 1;
@@ -1416,62 +1466,492 @@ static int mobility_fast(const Board& board, const int opp_hb[25]) {
             checkers = board[25];
         }
         if (checkers > 0) {
-            n += (gnubg_i - 5) * checkers * escapes(opp_hb, gnubg_i);
+            n += (gnubg_i - 5) * checkers * anEscapes[(opp_blocks >> (24 - gnubg_i)) & 4095];
         }
     }
     return n;
 }
 
-static int back_rescue_escapes_fast(const int player_hb[25], int opp_back) {
+static int back_rescue_escapes_fast(unsigned player_blocks, int opp_back) {
     int gnubg_nOppBack = opp_back > 0 ? opp_back - 1 : -1;
     if (gnubg_nOppBack < 0) return 36;
     int escape_point = 23 - gnubg_nOppBack;
     if (escape_point < 0) return 0;
-    return escapes1(player_hb, escape_point);
+    return anEscapes1[(player_blocks >> (24 - escape_point)) & 4095];
 }
 
-// Compute all extended features for one side (player) of the board.
-// `board` is from the player's perspective. `opp_back` is the highest point
-// with opponent checkers (from player's view). `player_hb` and `opp_hb` are
-// precomputed half-board arrays.
-static void compute_side_features(
-    const Board& board,
-    int opp_back,
-    const int player_hb[25],
-    const int opp_hb[25],
-    // Outputs:
-    int& out_break_contact,
-    int& out_free_pip,
-    int& out_piploss,
-    float& out_acontain,
-    float& out_contain,
-    int& out_mobility,
-    int& out_moment2_val,
-    int& out_enter,
-    int& out_timing_val,
-    float& out_backbone_val,
-    float& out_backg_val,
-    float& out_backg1_val,
-    int& out_backrescapes)
-{
-    out_break_contact = break_contact_fast(board, opp_back);
-    out_free_pip = free_pip_fast(board, opp_back);
-    out_piploss = compute_piploss(board);
-    out_acontain = acontainment_fast(player_hb, opp_back);
-    out_contain = containment_fast(player_hb);
-    out_mobility = mobility_fast(board, opp_hb);
-    out_moment2_val = moment2(board);
-    out_enter = enter_loss(board);
-    out_timing_val = timing_fast(board, opp_back);
-    out_backbone_val = backbone(board);
-    out_backg_val = backg(board);
-    out_backg1_val = backg1(board);
-    out_backrescapes = back_rescue_escapes_fast(player_hb, opp_back);
+// Point 1 is bit 0. A shift to the right moves a source checker towards
+// home; all blots on a given roll can then be tested together.
+struct ContactPointMasks {
+    unsigned occupied = 0;
+    unsigned made = 0;
+    unsigned spares3 = 0;
+    unsigned enemy_blots = 0;
+    unsigned enemy_blocks = 0;
+    unsigned pip_loss_sources = 0;
+    unsigned pip_loss_targets = 0;
+};
+
+static ContactPointMasks contact_point_masks(const Board& board) {
+    ContactPointMasks masks;
+    for (int i = 0; i < 24; ++i) {
+        const int checkers = board[i + 1];
+        masks.occupied |= static_cast<unsigned>(checkers > 0) << i;
+        masks.made |= static_cast<unsigned>(checkers >= 2) << i;
+        masks.spares3 |= static_cast<unsigned>(checkers >= 3) << i;
+        masks.enemy_blots |= static_cast<unsigned>(checkers == -1) << i;
+        masks.enemy_blocks |= static_cast<unsigned>(checkers <= -2) << i;
+    }
+    int occupied_home = 0;
+    unsigned two_checker_home_points = 0;
+    for (int i = 0; i < 6; ++i) {
+        occupied_home += board[i + 1] > 0;
+        two_checker_home_points |= static_cast<unsigned>(board[i + 1] == 2) << i;
+    }
+    // GNUbg's pip-loss feature preserves two-checker home points. With at
+    // most two occupied home points it also skips enemy blots on points 1–2.
+    masks.pip_loss_sources = masks.occupied & ~two_checker_home_points;
+    masks.pip_loss_targets = occupied_home > 2 ? masks.enemy_blots : masks.enemy_blots & ~3u;
+    return masks;
+}
+
+// Each bit describes one of the 24 points, with the ace point at bit zero.
+#if defined(__AVX2__)
+static unsigned reverse_points(unsigned bits) {
+    static constexpr auto reversed_byte = [] {
+        std::array<unsigned, 256> table{};
+        for (unsigned i = 1; i < table.size(); ++i)
+            table[i] = (table[i >> 1] >> 1) | ((i & 1u) << 7);
+        return table;
+    }();
+    return (reversed_byte[bits & 255] << 16) |
+           (reversed_byte[(bits >> 8) & 255] << 8) | reversed_byte[bits >> 16];
+}
+
+static std::pair<ContactPointMasks, ContactPointMasks> both_contact_point_masks(const Board& board) {
+    unsigned player_points = 0, player_made = 0, player_sp3 = 0;
+    unsigned enemy_points = 0, enemy_made = 0, enemy_sp3 = 0;
+    unsigned player_twos = 0, enemy_twos = 0;
+    const auto mask = [](__m256i v) { return static_cast<unsigned>(_mm256_movemask_ps(_mm256_castsi256_ps(v))); };
+    const auto zero = _mm256_setzero_si256();
+    const auto two_v = _mm256_set1_epi32(2);
+    const auto neg2_v = _mm256_set1_epi32(-2);
+    for (int i = 0; i < 24; i += 8) {
+        const auto points = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(board.data() + i + 1));
+        player_points |= mask(_mm256_cmpgt_epi32(points, zero)) << i;
+        player_made |= mask(_mm256_cmpgt_epi32(points, _mm256_set1_epi32(1))) << i;
+        player_sp3 |= mask(_mm256_cmpgt_epi32(points, two_v)) << i;
+        enemy_points |= mask(_mm256_cmpgt_epi32(zero, points)) << i;
+        enemy_made |= mask(_mm256_cmpgt_epi32(_mm256_set1_epi32(-1), points)) << i;
+        enemy_sp3 |= mask(_mm256_cmpgt_epi32(neg2_v, points)) << i;
+        if (i == 0) player_twos = mask(_mm256_cmpeq_epi32(points, two_v)) & 63;
+        if (i == 16) enemy_twos = (mask(_mm256_cmpeq_epi32(points, neg2_v)) & 252) << 16;
+    }
+    ContactPointMasks player{}, opponent{};
+    const auto three_home_points = [](unsigned occupied) {
+        unsigned home = occupied & 63;
+        home &= home - 1;
+        return (home & (home - 1)) != 0;
+    };
+    player.occupied = player_points;
+    player.made = player_made;
+    player.spares3 = player_sp3;
+    player.enemy_blots = enemy_points ^ enemy_made;
+    player.enemy_blocks = enemy_made;
+    player.pip_loss_sources = player_points & ~player_twos;
+    player.pip_loss_targets = three_home_points(player_points) ? player.enemy_blots : player.enemy_blots & ~3u;
+    opponent.occupied = reverse_points(enemy_points);
+    opponent.made = reverse_points(enemy_made);
+    opponent.spares3 = reverse_points(enemy_sp3);
+    opponent.enemy_blots = reverse_points(player_points ^ player_made);
+    opponent.enemy_blocks = reverse_points(player_made);
+    opponent.pip_loss_sources = reverse_points(enemy_points & ~enemy_twos);
+    opponent.pip_loss_targets = three_home_points(opponent.occupied) ? opponent.enemy_blots : opponent.enemy_blots & ~3u;
+    return {player, opponent};
+}
+#endif
+
+// One-based point number, with zero denoting the empty mask.
+static int highest_set_point(unsigned mask) {
+    if (mask == 0) return 0;
+#if defined(_MSC_VER)
+    unsigned long index;
+    _BitScanReverse(&index, mask);
+    return static_cast<int>(index) + 1;
+#elif defined(__GNUC__) || defined(__clang__)
+    return std::numeric_limits<unsigned>::digits - __builtin_clz(mask);
+#else
+    int point = 0;
+    for (; mask; mask >>= 1) ++point;
+    return point;
+#endif
+}
+
+static int forward_anchor_from_mask(unsigned made) {
+    const unsigned on_opponent_side = made >> 12;
+    if (on_opponent_side == 0) return 0;
+    // Lowest of points 13–24, expressed from the opponent's perspective.
+    return 13 - highest_set_point(on_opponent_side & (0u - on_opponent_side));
+}
+
+static float blocked_entry_probability(unsigned enemy_blocks) {
+    static constexpr auto point_counts = [] {
+        std::array<int, 64> counts{};
+        for (int i = 1; i < 64; ++i) counts[i] = counts[i >> 1] + (i & 1);
+        return counts;
+    }();
+    const int blocked = point_counts[(enemy_blocks >> 18) & 63];
+    return static_cast<float>(blocked * blocked) / 36.0f;
+}
+
+static float backbone_from_mask(const Board& board, unsigned made) {
+    made &= ~1u;  // The backbone feature excludes point 1.
+    int previous = 0;
+    int weighted_count = 0;
+    int checker_count = 0;
+    while (made) {
+        const int point = highest_set_point(made);
+        made ^= 1u << (point - 1);
+        if (previous) {
+            const int gap = previous - point;
+            const int weight = gap <= 6 ? 11 : (gap <= 11 ? 13 - gap : 0);
+            weighted_count += weight * board[previous];
+            checker_count += board[previous];
+        }
+        previous = point;
+    }
+    if (checker_count == 0) return 0.0f;
+    return 1.0f - static_cast<float>(weighted_count) / static_cast<float>(11 * checker_count);
+}
+
+// Each intermediate blocker mask has already been shifted to the target
+// point's coordinates. A path of length k needs k-1 open intermediate points.
+static unsigned double_roll_targets(unsigned sources, unsigned blots, int die,
+                                    unsigned block1, unsigned block2, unsigned block3) {
+    const unsigned from_two = sources >> (2 * die);
+    const unsigned from_three = sources >> (3 * die);
+    const unsigned from_four = sources >> (4 * die);
+    const unsigned indirect = ~block1 & (from_two | (~block2 & (from_three | (~block3 & from_four))));
+    return blots & ((sources >> die) | indirect);
+}
+
+static bool different_targets(unsigned first, unsigned second) {
+    const unsigned both = first | second;
+    return first && second && (both & (both - 1));
+}
+
+static bool two_hits_on_doubles(const ContactPointMasks& masks, unsigned sources,
+                                unsigned direct, int die, unsigned block1,
+                                unsigned block2, unsigned block3) {
+    const unsigned blots = masks.enemy_blots;
+    // Two different targets. The reference assigns the roll using the gcd
+    // of the two distances; their normalized step counts must add to <= 4.
+    // This gives (1,1), (1,2), or (1,3), in either order.
+    const unsigned after_two = blots & ~block1 & (sources >> (2 * die));
+    const unsigned after_three = blots & ~block1 & ~block2 & (sources >> (3 * die));
+    if (different_targets(direct, direct | after_two | after_three)) return true;
+
+    // After a direct hit (including entry from the bar) continue to a
+    // second blot one, two or three steps farther towards home.
+    const unsigned lower_one = blots << die;
+    const unsigned lower_two = blots << (2 * die);
+    const unsigned lower_three = blots << (3 * die);
+    const unsigned lower_targets = lower_one | (~(masks.enemy_blocks << die) &
+        (lower_two | (~(masks.enemy_blocks << (2 * die)) & lower_three)));
+    if (direct & lower_targets) return true;
+
+    // From the lower blot, look back for an on-board checker which crosses
+    // another blot. The trained feature tests the first two intermediate
+    // points for that other blot on a four-step path.
+    const unsigned higher_one = blots >> die;
+    const unsigned higher_two = blots >> (2 * die);
+    const unsigned from_two = masks.occupied >> (2 * die);
+    const unsigned from_three = masks.occupied >> (3 * die);
+    const unsigned from_four = masks.occupied >> (4 * die);
+    const unsigned via_blot = (higher_one & from_two) |
+        (~block2 & (higher_one | higher_two) & (from_three | (~block3 & from_four)));
+    return (blots & ~block1 & via_blot) != 0;
+}
+
+static bool two_hits_from_separate_checkers(unsigned high_targets, unsigned low_targets,
+                                           int high_die, int low_die, unsigned stacked) {
+    if (low_targets == 0) return false;
+    while (high_targets) {
+        const unsigned target = high_targets & (0u - high_targets);
+        const unsigned source = target << high_die;
+        // Hit a different blot; a single checker cannot make both direct hits.
+        const unsigned same_checker = (source & stacked) ? 0u : source >> low_die;
+        if (low_targets & ~(target | same_checker)) return true;
+        high_targets ^= target;
+    }
+    return false;
+}
+
+// The trained pip-loss feature takes the largest hit target for each roll.
+// With one on the bar it also allows a direct hit by an on-board checker
+// when the other die can enter. The legacy feature visits the smaller direct
+// die first and uses at most one on-board hit; on doubles it checks the
+// two-die entry point for that direct hit.
+static int entry_pip_loss(const Board& board, const ContactPointMasks& masks) {
+    constexpr unsigned bar = 1u << 24;
+    const unsigned targets = masks.pip_loss_targets;
+    if (!targets) return 0;
+    const unsigned blocks = masks.enemy_blocks;
+    unsigned direct[7], entered[7];
+    int total = 0;
+    const bool one_on_bar = board[25] == 1;
+    for (int die = 1; die <= 6; ++die) {
+        entered[die] = (bar >> die) & targets;
+        direct[die] = (masks.pip_loss_sources >> die) & targets;
+        unsigned hits = entered[die];
+        if (one_on_bar) {
+            hits = double_roll_targets(bar, targets, die, blocks >> die, blocks >> (2*die),
+                                      blocks >> (3*die));
+            if (!(blocks & (bar >> (2 * die)))) hits |= direct[die];
+        }
+        total += highest_set_point(hits);
+    }
+    for (int high = 2; high <= 6; ++high) {
+        for (int low = 1; low < high; ++low) {
+            unsigned hits = entered[low] | entered[high];
+            if (one_on_bar) {
+                const bool enter_high = !(blocks & (bar >> high));
+                const bool enter_low = !(blocks & (bar >> low));
+                if (enter_high || enter_low) hits |= (bar >> (high + low)) & targets;
+                if (enter_high && direct[low]) hits |= direct[low];
+                else if (enter_low) hits |= direct[high];
+            }
+            total += 2 * highest_set_point(hits);
+        }
+    }
+    return total;
+}
+
+struct ShotFeatures {
+    int single_hits = 0;
+    int double_hits = 0;
+    int pip_loss = 0;
+};
+
+#if defined(__AVX2__)
+// Eight independent 24-point target masks, one per dice roll.
+struct RollMasks {
+    __m256i bits;
+    explicit RollMasks(unsigned value) : bits(_mm256_set1_epi32(value)) {}
+    RollMasks(__m256i value) : bits(value) {}
+    friend RollMasks operator&(RollMasks a, RollMasks b) { return _mm256_and_si256(a.bits, b.bits); }
+    friend RollMasks operator|(RollMasks a, RollMasks b) { return _mm256_or_si256(a.bits, b.bits); }
+    friend RollMasks operator~(RollMasks a) { return _mm256_xor_si256(a.bits, _mm256_set1_epi32(-1)); }
+    friend RollMasks operator+(RollMasks a, RollMasks b) { return _mm256_add_epi32(a.bits, b.bits); }
+    friend RollMasks operator-(RollMasks a, RollMasks b) { return _mm256_sub_epi32(a.bits, b.bits); }
+    friend RollMasks operator>>(RollMasks a, RollMasks b) { return _mm256_srlv_epi32(a.bits, b.bits); }
+    friend RollMasks operator<<(RollMasks a, RollMasks b) { return _mm256_sllv_epi32(a.bits, b.bits); }
+    RollMasks first() const { return *this & (RollMasks(0u) - *this); }
+    RollMasks nonempty() const { return _mm256_cmpgt_epi32(bits, _mm256_setzero_si256()); }
+    int hit_rolls() const {
+        return _mm_popcnt_u32(_mm256_movemask_ps(_mm256_castsi256_ps(nonempty().bits)));
+    }
+    RollMasks highest_points() const {
+        // A 24-bit mask converts exactly to binary32. Its unbiased exponent
+        // plus one is the point index. Clamp the empty mask's result to zero.
+        const __m256i exp = _mm256_srli_epi32(_mm256_castps_si256(_mm256_cvtepi32_ps(bits)), 23);
+        return _mm256_max_epi32(_mm256_setzero_si256(), _mm256_sub_epi32(exp, _mm256_set1_epi32(126)));
+    }
+    int sum() const {
+        int lanes[8];
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(lanes), bits);
+        return std::accumulate(lanes, lanes + 8, 0);
+    }
+};
+
+static ShotFeatures off_bar_shots(const ContactPointMasks& masks, unsigned reachable_blots) {
+    ShotFeatures counts;
+    const RollMasks occupied(masks.occupied), made(masks.made), blocks(masks.enemy_blocks);
+    const RollMasks pip_sources(masks.pip_loss_sources), pip_targets(masks.pip_loss_targets);
+    const RollMasks blots(reachable_blots);
+    const bool multiple = (reachable_blots & (reachable_blots - 1)) != 0;
+
+    // Six doubles. Shifts of 32 make the spare lanes empty.
+    const RollMasks die = _mm256_setr_epi32(1,2,3,4,5,6,32,32);
+    const RollMasks twice = die + die, three = twice + die, four = twice + twice;
+    const RollMasks b1 = blocks >> die, b2 = blocks >> twice, b3 = blocks >> three;
+    const auto double_paths = [&](RollMasks sources) {
+        return (sources >> die) | (~b1 & ((sources >> twice) |
+               (~b2 & ((sources >> three) | (~b3 & (sources >> four))))));
+    };
+    counts.single_hits = (blots & double_paths(occupied)).hit_rolls();
+    if (multiple) {
+        const RollMasks direct = blots & (occupied >> die);
+        const RollMasks from2 = occupied >> twice, from3 = occupied >> three, from4 = occupied >> four;
+        const RollMasks all = direct | (blots & ~b1 & (from2 | (~b2 & from3)));
+        const RollMasks distinct = direct.nonempty() & all & (all - RollMasks(1u));
+        const RollMasks lower = (blots << die) | (~(blocks << die) &
+            ((blots << twice) | (~(blocks << twice) & (blots << three))));
+        const RollMasks higher = blots >> die;
+        const RollMasks via_blot = (higher & from2) | (~b2 & (higher | (blots >> twice)) & (from3 | (~b3 & from4)));
+        counts.double_hits = (distinct | (direct & lower) | (blots & ~b1 & via_blot)).hit_rolls();
+    }
+    RollMasks pip_total = (pip_targets & double_paths(pip_sources)).highest_points();
+
+    // Fifteen unlike rolls, each with two equally likely dice orders.
+    const RollMasks high[] = {_mm256_setr_epi32(2,3,3,4,4,4,5,5), _mm256_setr_epi32(5,5,6,6,6,6,6,32)};
+    const RollMasks low[] = {_mm256_setr_epi32(1,1,2,1,2,3,1,2), _mm256_setr_epi32(3,4,1,2,3,4,5,32)};
+    for (int group = 0; group < 2; ++group) {
+        const RollMasks h = high[group], l = low[group], sum = h + l;
+        const RollMasks open = ~((blocks >> h) & (blocks >> l));
+        const RollMasks hd = blots & (occupied >> h), ld = blots & (occupied >> l);
+        counts.single_hits += 2 * (hd | ld | (blots & open & (occupied >> sum))).hit_rolls();
+        if (multiple) {
+            const RollMasks through = (hd & (blots << l)) | (ld & (blots << h));
+            // A pair of direct hits can fail only on the same target or from
+            // the same lone checker. If the two lowest targets coincide, any
+            // higher h target works. If they share a source, any higher l target
+            // works. Testing each lowest target against the other set suffices.
+            const RollMasks first_h = hd.first(), first_l = ld.first();
+            const RollMasks lone_h = ~made & (first_h << h), lone_l = ~made & (first_l << l);
+            const RollMasks other_l = ld & ~(first_h | (lone_h >> l));
+            const RollMasks other_h = hd & ~(first_l | (lone_l >> h));
+            counts.double_hits += 2 * (through | (hd.nonempty() & other_l) |
+                                       (ld.nonempty() & other_h)).hit_rolls();
+        }
+        const RollMasks hits = pip_targets &
+            ((pip_sources >> h) | (pip_sources >> l) | (open & (pip_sources >> sum)));
+        const RollMasks points = hits.highest_points();
+        pip_total = pip_total + points + points;
+    }
+    counts.pip_loss = pip_total.sum();
+    return counts;
+}
+#endif
+
+// The bar changes the GNUbg pip-loss calculation. Its no-bar case uses the
+// highest hittable target per roll. Checkers on the bar restrict legal entries
+// and which direct hits by on-board checkers contribute to pip loss.
+template<bool OnBar>
+static ShotFeatures shot_features(const Board& board, const ContactPointMasks& masks) {
+    ShotFeatures counts;
+    unsigned blots = masks.enemy_blots;
+    if (!OnBar && blots) {
+        if (!masks.occupied) return counts;
+        // Blots at or beyond the rearmost checker cannot be hit.
+        blots &= (1u << (highest_set_point(masks.occupied) - 1)) - 1;
+    }
+    if (blots == 0) return counts;
+#if defined(__AVX2__)
+    if constexpr (!OnBar) return off_bar_shots(masks, blots);
+#endif
+    const bool multiple_blots = (blots & (blots - 1)) != 0;
+    // The trained single-shot feature uses only on-board sources. The
+    // double-shot feature also considers entries, including a stacked bar.
+    const unsigned sources = masks.occupied | (OnBar ? 1u << 24 : 0u);
+    const unsigned stacked = masks.made | (static_cast<unsigned>(board[25] > 1) << 24);
+    unsigned direct[7]{}, direct_with_bar[7]{}, pip_direct[7]{};
+    for (int die = 1; die <= 6; ++die) {
+        const unsigned block1 = masks.enemy_blocks >> die;
+        const unsigned block2 = masks.enemy_blocks >> (2 * die);
+        const unsigned block3 = masks.enemy_blocks >> (3 * die);
+        direct[die] = blots & (masks.occupied >> die);
+        direct_with_bar[die] = blots & (sources >> die);
+        counts.single_hits += double_roll_targets(masks.occupied, blots, die, block1, block2, block3) != 0;
+        if (multiple_blots) {
+            counts.double_hits += two_hits_on_doubles(masks, sources, direct_with_bar[die],
+                                                     die, block1, block2, block3);
+        }
+        if constexpr (!OnBar) {
+            pip_direct[die] = masks.pip_loss_targets & (masks.pip_loss_sources >> die);
+            counts.pip_loss += highest_set_point(double_roll_targets(masks.pip_loss_sources,
+                masks.pip_loss_targets, die, block1, block2, block3));
+        }
+    }
+    for (int high = 2; high <= 6; ++high) {
+        for (int low = 1; low < high; ++low) {
+            // There are two orders for unlike dice. Either open intermediate
+            // permits a two-die path; hit counts weight the roll twice.
+            const unsigned open_path = ~((masks.enemy_blocks >> high) & (masks.enemy_blocks >> low));
+            const unsigned combined = blots & open_path & (masks.occupied >> (high + low));
+            counts.single_hits += 2 * ((direct[high] | direct[low] | combined) != 0);
+            if (multiple_blots) {
+                const bool step_through = (direct_with_bar[high] & (blots << low)) ||
+                                          (direct_with_bar[low] & (blots << high));
+                counts.double_hits += 2 * (step_through || two_hits_from_separate_checkers(
+                    direct_with_bar[high], direct_with_bar[low], high, low, stacked));
+            }
+            if constexpr (!OnBar) {
+                const unsigned pip_combined = masks.pip_loss_targets & open_path &
+                                              (masks.pip_loss_sources >> (high + low));
+                counts.pip_loss += 2 * highest_set_point(pip_direct[high] | pip_direct[low] | pip_combined);
+            }
+        }
+    }
+    if constexpr (OnBar) counts.pip_loss = entry_pip_loss(board, masks);
+    return counts;
+}
+
+// A saved half describes exactly the same checkers and bar. Its one-sided
+// features survive unchanged. Interaction features also depend on the
+// opposing checkers, their made points, and the position of their back man.
+static void contact_half(const Board& board, const ContactPointMasks& side, unsigned other_made,
+                         float* out, const float* saved = nullptr, int previous_opp_back = -1) {
+    const int back = highest_set_point(side.occupied);
+    const int opp_back = highest_set_point(side.enemy_blots | side.enemy_blocks);
+    if (saved) {
+        std::copy_n(saved, 26, out);
+    } else {
+        const int off = player_borne_off(board);
+        const int forward = forward_anchor_from_mask(side.made);
+        const float contain = containment_fast(side.made);
+        out[0] = board[25] / 2.0f;
+        out[1] = off >= 5 ? 1.0f : off / 5.0f;
+        out[2] = off >= 10 ? 1.0f : (off <= 5 ? 0.0f : (off - 5) / 5.0f);
+        out[3] = off <= 10 ? 0.0f : (off - 10) / 5.0f;
+        out[5] = forward == 0 ? 2.0f : forward / 6.0f;
+        out[9] = back / 24.0f;
+        out[10] = highest_set_point(side.made) / 24.0f;
+        out[16] = contain * (1.0f / 36.0f);
+        out[17] = (contain * contain) * (1.0f / 1296.0f);
+        out[19] = moment2(board) / 400.0f;
+        out[22] = backbone_from_mask(board, side.made);
+        out[23] = backg(board);
+        out[24] = backg1(board);
+    }
+    if (!saved || previous_opp_back != opp_back) {
+        const float contain = acontainment_fast(side.made, opp_back);
+        out[11] = break_contact_fast(board, opp_back) / 167.0f;
+        out[12] = free_pip_fast(board, opp_back) / 100.0f;
+        out[14] = contain * (1.0f / 36.0f);
+        out[15] = (contain * contain) * (1.0f / 1296.0f);
+        out[21] = timing_fast(board, opp_back) / 100.0f;
+        out[25] = back_rescue_escapes_fast(side.made, opp_back) / 36.0f;
+    }
+    const auto shots = board[25] ? shot_features<true>(board, side) : shot_features<false>(board, side);
+    const int escapes = back < 19 ? 36 : back_escape_counts[back - 19][(side.enemy_blocks >> (back - 13)) & 4095];
+    const int entry_loss = board[25] ? entry_losses[board[25] > 1][other_made & 63] : 0;
+    out[4] = blocked_entry_probability(side.enemy_blocks);
+    out[6] = shots.single_hits / 36.0f;
+    out[7] = shots.double_hits / 36.0f;
+    out[8] = escapes / 36.0f;
+    out[13] = shots.pip_loss / (12.0f * 36.0f);
+    out[18] = mobility_fast(board, other_made) / 3600.0f;
+    out[20] = entry_loss / (36.0f * (49.0f / 6.0f));
+}
+
+static void contact_aux(const Board& board, float* p_aux, float* o_aux,
+                        const float* saved_opponent = nullptr, int previous_front_in_opponent_view = -1) {
+    const Board flipped = flip(board);
+#if defined(__AVX2__)
+    const auto [player, opponent] = both_contact_point_masks(board);
+#else
+    const auto player = contact_point_masks(board);
+    const auto opponent = contact_point_masks(flipped);
+#endif
+    init_escape_tables();
+    contact_half(board, player, opponent.made, p_aux);
+    contact_half(flipped, opponent, player.made, o_aux, saved_opponent, previous_front_in_opponent_view);
 }
 
 std::array<float, EXTENDED_CONTACT_INPUTS> compute_extended_contact_inputs(const Board& board) {
     static_assert(EXTENDED_CONTACT_INPUTS == 244, "Expected 244 inputs");
-    std::array<float, EXTENDED_CONTACT_INPUTS> inputs;  // all entries assigned below
+    std::array<float, EXTENDED_CONTACT_INPUTS> inputs;
 
     constexpr int P2_OFFSET = 122;  // Player 2 block starts at index 122
 
@@ -1495,129 +1975,932 @@ std::array<float, EXTENDED_CONTACT_INPUTS> compute_extended_contact_inputs(const
         inputs[p1 + 3] = m_feat[3];
     }
 
-    // Precompute shared data once
-    // Extract half-boards once (used by containment, acontainment, mobility, backrescapes).
-    int player_hb[25], opp_hb[25];
-    extract_player_half(board, player_hb);
-    extract_opponent_half(board, opp_hb);
+    contact_aux(board, inputs.data() + 96, inputs.data() + P2_OFFSET + 96);
+    return inputs;
+}
 
-    // Flipped half-boards are a permutation of the same arrays:
-    // player of flipped == opponent half-board of original, and vice versa.
-    int flipped_player_hb[25], flipped_opp_hb[25];
-    std::copy(std::begin(opp_hb), std::end(opp_hb), std::begin(flipped_player_hb));
-    std::copy(std::begin(player_hb), std::end(player_hb), std::begin(flipped_opp_hb));
+namespace {
+struct CheckerTactics {
+    Board board{};
+    std::array<float, 26> player{}, opponent{};
+    bool valid = false;
+};
 
-    // Compute both back-checker values in one pass:
-    // p_opp_back: highest point with opponent checkers (board perspective).
-    // o_opp_back: highest point with opponent checkers in flipped board
-    //             => lowest positive point for the original player.
-    int p_opp_back = 0;
-    int o_opp_back = 0;
-    for (int i = 1; i <= 24; ++i) {
-        const int fwd_pt = i;
-        const int rev_pt = 25 - i;
-        if (p_opp_back == 0 && board[rev_pt] < 0) p_opp_back = rev_pt;
-        if (o_opp_back == 0 && board[fwd_pt] > 0) o_opp_back = 25 - fwd_pt;
+// A 21-roll search node encodes ~250-350 sibling endpoints before the cube
+// evaluator scores any of them; 2048 power-of-2 entries eliminate >95% of collisions.
+CheckerTactics& checker_tactics(const Board& endpoint) {
+    static thread_local std::array<CheckerTactics, 2048> entries;
+    // Salt each point separately. Independent products vectorize, and
+    // moving two checkers the same pip distance still changes the hash.
+    static constexpr auto salts = [] {
+        std::array<uint32_t, 26> values{};
+        uint32_t state = 384729u;
+        for (auto& v : values) {
+            state = state * 1664525u + 1013904223u;
+            v = state;
+        }
+        return values;
+    }();
+    uint32_t hash = 0;
+    for (size_t i = 0; i < endpoint.size(); ++i)
+        hash += static_cast<uint32_t>(endpoint[i]) * salts[i];
+    return entries[(hash ^ (hash >> 16)) % entries.size()];
+}
+}
+
+void remember_checker_contact_inputs(const Board& endpoint, const float* player_aux, const float* opponent_aux) {
+    auto& entry = checker_tactics(endpoint);
+    entry.board = endpoint;
+    std::copy_n(player_aux, 26, entry.player.begin());
+    std::copy_n(opponent_aux, 26, entry.opponent.begin());
+    entry.valid = true;
+}
+
+void fill_cube_vig_tactics(const Board& board, float* out52) {
+    const Board endpoint = flip(board);
+    const auto& entry = checker_tactics(endpoint);
+    if (!entry.valid || entry.board != endpoint) {
+        contact_aux(board, out52, out52 + 26);
+        return;
+    }
+    std::copy_n(entry.opponent.data(), 26, out52);
+    std::copy_n(entry.player.data(), 26, out52 + 26);
+}
+
+CubeVigTactics compute_cube_vig_tactics(const Board& board) {
+    CubeVigTactics inputs;
+    fill_cube_vig_tactics(board, inputs.data());
+    return inputs;
+}
+
+namespace {
+inline int max_prime_run24(unsigned m) {
+    if (m == 0) return 0;
+    unsigned m2 = m & (m >> 1);
+    if (m2 == 0) return 1;
+    unsigned m3 = m2 & (m >> 2);
+    if (m3 == 0) return 2;
+    unsigned m4 = m3 & (m >> 3);
+    if (m4 == 0) return 3;
+    unsigned m5 = m4 & (m >> 4);
+    if (m5 == 0) return 4;
+    return (m5 & (m >> 5)) ? 6 : 5;
+}
+
+inline ContactAux56Meta fill_ext56_tail_and_meta(
+    const Board& board, const ContactPointMasks& player, const ContactPointMasks& opponent,
+    float* out56)
+{
+    ContactAux56Meta meta{};
+    int p_on = board[25], o_on = board[0];
+    int p_pips = p_on * 25, o_pips = o_on * 25;
+    const int first_p = player.occupied
+        ? highest_set_point(player.occupied & (0u - player.occupied))
+        : 0;
+#if defined(__AVX2__)
+    const __m256i z = _mm256_setzero_si256();
+    const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(board.data() + 1));
+    const __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(board.data() + 9));
+    const __m256i b2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(board.data() + 17));
+    const __m256i p0 = _mm256_max_epi32(b0, z);
+    const __m256i p1 = _mm256_max_epi32(b1, z);
+    const __m256i p2 = _mm256_max_epi32(b2, z);
+    const __m256i o0 = _mm256_max_epi32(_mm256_sub_epi32(z, b0), z);
+    const __m256i o1 = _mm256_max_epi32(_mm256_sub_epi32(z, b1), z);
+    const __m256i o2 = _mm256_max_epi32(_mm256_sub_epi32(z, b2), z);
+
+    const __m256i wp0 = _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 8);
+    const __m256i wp1 = _mm256_setr_epi32(9, 10, 11, 12, 13, 14, 15, 16);
+    const __m256i wp2 = _mm256_setr_epi32(17, 18, 19, 20, 21, 22, 23, 24);
+    const __m256i wo0 = _mm256_setr_epi32(24, 23, 22, 21, 20, 19, 18, 17);
+    const __m256i wo1 = _mm256_setr_epi32(16, 15, 14, 13, 12, 11, 10, 9);
+    const __m256i wo2 = _mm256_setr_epi32(8, 7, 6, 5, 4, 3, 2, 1);
+
+    const __m256i vp_on = _mm256_add_epi32(_mm256_add_epi32(p0, p1), p2);
+    const __m256i vo_on = _mm256_add_epi32(_mm256_add_epi32(o0, o1), o2);
+    const __m256i vp_pp = _mm256_add_epi32(
+        _mm256_add_epi32(_mm256_mullo_epi32(p0, wp0), _mm256_mullo_epi32(p1, wp1)),
+        _mm256_mullo_epi32(p2, wp2));
+    const __m256i vo_pp = _mm256_add_epi32(
+        _mm256_add_epi32(_mm256_mullo_epi32(o0, wo0), _mm256_mullo_epi32(o1, wo1)),
+        _mm256_mullo_epi32(o2, wo2));
+
+    // Horizontal reduce 4 sums at once: [vp_on, vo_on, vp_pp, vo_pp]
+    const __m256i h01 = _mm256_hadd_epi32(vp_on, vo_on);
+    const __m256i h23 = _mm256_hadd_epi32(vp_pp, vo_pp);
+    const __m256i h4  = _mm256_hadd_epi32(h01, h23);
+    const __m128i s4  = _mm_add_epi32(_mm256_castsi256_si128(h4), _mm256_extracti128_si256(h4, 1));
+    alignas(16) int sums[4];
+    _mm_store_si128(reinterpret_cast<__m128i*>(sums), s4);
+    p_on   += sums[0];
+    o_on   += sums[1];
+    p_pips += sums[2];
+    o_pips += sums[3];
+#else
+    for (int i = 0; i < 24; ++i) {
+        const int v = board[i + 1];
+        if (v > 0) {
+            p_on += v;
+            p_pips += v * (i + 1);
+        } else if (v < 0) {
+            const int av = -v;
+            o_on += av;
+            o_pips += av * (24 - i);
+        }
+    }
+#endif
+    meta.p_on = p_on;
+    meta.o_on = o_on;
+    meta.p_pips = p_pips;
+    meta.o_pips = o_pips;
+    meta.p_made = player.made;
+    meta.o_made_in_p_view = player.enemy_blocks;
+    meta.front_in_opp_view = first_p > 0 ? (25 - first_p) : 0;
+
+    out56[52] = static_cast<float>(p_pips) * (1.0f / 200.0f);
+    out56[53] = static_cast<float>(o_pips) * (1.0f / 200.0f);
+    out56[54] = static_cast<float>(o_pips - p_pips) / static_cast<float>(p_pips + o_pips + 10);
+    out56[55] = static_cast<float>(max_prime_run24(player.made) - max_prime_run24(opponent.made)) * (1.0f / 6.0f);
+    return meta;
+}
+} // namespace
+
+ContactAux56Meta compute_contact_aux_56(
+    const Board& board, float* out56, bool save_checker_tactics)
+{
+    const Board flipped = flip(board);
+#if defined(__AVX2__)
+    const auto [player, opponent] = both_contact_point_masks(board);
+#else
+    const auto player = contact_point_masks(board);
+    const auto opponent = contact_point_masks(flipped);
+#endif
+    init_escape_tables();
+    contact_half(board, player, opponent.made, out56);
+    contact_half(flipped, opponent, player.made, out56 + 26);
+    if (save_checker_tactics) {
+        remember_checker_contact_inputs(board, out56, out56 + 26);
+    }
+    return fill_ext56_tail_and_meta(board, player, opponent, out56);
+}
+
+ContactAux56Meta compute_contact_aux_56_delta(
+    const Board& board, const Board& base, uint32_t changed_mask24,
+    const float* saved_aux56, int base_front_in_opp_view,
+    float* out56, bool save_checker_tactics)
+{
+    bool same_opponent = (board[0] == base[0]);
+    for (unsigned bits = changed_mask24; same_opponent && bits; bits &= bits - 1) {
+        const int point = highest_set_point(bits & (0u - bits));
+        same_opponent = (board[point] >= 0 && base[point] >= 0);
+    }
+    const Board flipped = flip(board);
+#if defined(__AVX2__)
+    const auto [player, opponent] = both_contact_point_masks(board);
+#else
+    const auto player = contact_point_masks(board);
+    const auto opponent = contact_point_masks(flipped);
+#endif
+    init_escape_tables();
+    contact_half(board, player, opponent.made, out56);
+    contact_half(flipped, opponent, player.made, out56 + 26,
+                 same_opponent ? (saved_aux56 + 26) : nullptr,
+                 base_front_in_opp_view);
+    if (save_checker_tactics) {
+        remember_checker_contact_inputs(board, out56, out56 + 26);
+    }
+    return fill_ext56_tail_and_meta(board, player, opponent, out56);
+}
+
+namespace {
+
+inline int popcnt24_u32(unsigned x) {
+#if defined(_MSC_VER) && defined(_M_X64)
+    return static_cast<int>(__popcnt(x));
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcount(x);
+#else
+    x = x - ((x >> 1) & 0x55555555u);
+    x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
+    return static_cast<int>((((x + (x >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24);
+#endif
+}
+
+struct ScalarRollMask {
+    unsigned bits = 0;
+    ScalarRollMask() = default;
+    explicit ScalarRollMask(unsigned v) : bits(v) {}
+    friend ScalarRollMask operator&(ScalarRollMask a, ScalarRollMask b) { return ScalarRollMask(a.bits & b.bits); }
+    friend ScalarRollMask operator|(ScalarRollMask a, ScalarRollMask b) { return ScalarRollMask(a.bits | b.bits); }
+    friend ScalarRollMask operator~(ScalarRollMask a) { return ScalarRollMask(~a.bits); }
+    friend ScalarRollMask operator+(ScalarRollMask a, ScalarRollMask b) { return ScalarRollMask(a.bits + b.bits); }
+    friend ScalarRollMask operator>>(ScalarRollMask a, ScalarRollMask b) {
+        return ScalarRollMask(b.bits < 32 ? (a.bits >> b.bits) : 0u);
+    }
+    friend ScalarRollMask operator<<(ScalarRollMask a, ScalarRollMask b) {
+        return ScalarRollMask(b.bits < 32 ? (a.bits << b.bits) : 0u);
+    }
+    ScalarRollMask nonempty() const { return ScalarRollMask(bits != 0 ? 0xFFFFFFFFu : 0u); }
+    int hit_rolls_masked(unsigned mask) const { return (bits != 0 && (mask & 1u)) ? 1 : 0; }
+    int popcnt12_sum_masked(unsigned mask) const {
+        return (mask & 1u) ? popcnt24_u32(bits & 0xFFFu) : 0;
+    }
+};
+
+#if defined(__AVX2__)
+inline int rollmask_hits_masked(RollMasks m, unsigned lane_mask) {
+    const __m256i eq0 = _mm256_cmpeq_epi32(m.bits, _mm256_setzero_si256());
+    const unsigned nz = (~static_cast<unsigned>(_mm256_movemask_ps(_mm256_castsi256_ps(eq0)))) & 0xFFu;
+    return _mm_popcnt_u32(nz & lane_mask);
+}
+
+inline int rollmask_popcnt12_sum_masked(RollMasks m, unsigned lane_mask) {
+    const __m256i lut = _mm256_setr_epi8(
+        0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4,
+        0,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4);
+    const __m256i low_nib = _mm256_set1_epi32(0x0F);
+    const __m256i b0 = _mm256_and_si256(m.bits, low_nib);
+    const __m256i b1 = _mm256_and_si256(_mm256_srli_epi32(m.bits, 4), low_nib);
+    const __m256i b2 = _mm256_and_si256(_mm256_srli_epi32(m.bits, 8), low_nib);
+    __m256i c = _mm256_add_epi32(
+        _mm256_add_epi32(_mm256_shuffle_epi8(lut, b0), _mm256_shuffle_epi8(lut, b1)),
+        _mm256_shuffle_epi8(lut, b2));
+    if (lane_mask == 0x3Fu) {
+        c = _mm256_and_si256(c, _mm256_setr_epi32(-1, -1, -1, -1, -1, -1, 0, 0));
+    } else if (lane_mask == 0x7Fu) {
+        c = _mm256_and_si256(c, _mm256_setr_epi32(-1, -1, -1, -1, -1, -1, -1, 0));
+    }
+    const __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(c), _mm256_extracti128_si256(c, 1));
+    const __m128i s2 = _mm_add_epi32(s4, _mm_srli_si128(s4, 8));
+    return _mm_cvtsi128_si32(_mm_add_epi32(s2, _mm_srli_si128(s2, 4)));
+}
+#endif
+
+struct ConstructiveAccum {
+    int make_home = 0;
+    int make_gold = 0;
+    int make_prime = 0;
+    int make_front = 0;
+    int ext_prime = 0;
+    int pt_on_head = 0;
+    int safe_hit = 0;
+    int hit_home = 0;
+    int clean_vuln = 0;
+    int back_leap = 0;
+    int back_join = 0;
+    int crunch = 0;
+    int builder_dup = 0;
+};
+
+struct ConstructiveSetup {
+    int bar = 0;
+    int opp_bar = 0;
+    unsigned occ = 0;
+    unsigned made = 0;
+    unsigned e_blots = 0;
+    unsigned e_blocks = 0;
+    unsigned own_blots = 0;
+    unsigned fb = 0;
+    unsigned open24 = 0;
+    unsigned unmade_open = 0;
+    unsigned front_prime_zone = 0;
+    unsigned prime_adj_mask = 0;
+    unsigned vuln_blots = 0;
+    unsigned safe_dest = 0;
+    unsigned back_bit = 0;
+    unsigned escape18 = 0;
+    unsigned back_blots = 0;
+    unsigned join_or_safe = 0;
+    unsigned outer_occ = 0;
+    bool single_lone_outer = false;
+};
+
+template <typename MaskT, typename HitFn, typename Pop12Fn>
+inline void eval_constructive_doubles(
+    const ConstructiveSetup& st, MaskT d, unsigned active_mask,
+    HitFn hit_fn, Pop12Fn pop12_fn, ConstructiveAccum& acc)
+{
+    const MaskT d2 = d + d;
+    const MaskT d3 = d2 + d;
+    const MaskT d4 = d2 + d2;
+    const MaskT e_blocks(st.e_blocks), e_blots(st.e_blots);
+    const MaskT b1 = e_blocks >> d, b2 = e_blocks >> d2, b3 = e_blocks >> d3;
+    const MaskT open24(st.open24), unmade_open(st.unmade_open), own_blots(st.own_blots);
+    const MaskT fb(st.fb), made(st.made), occ(st.occ);
+    const MaskT vuln_blots(st.vuln_blots), safe_dest(st.safe_dest);
+    const MaskT escape18(st.escape18), join_or_safe(st.join_or_safe);
+
+    MaskT clean_made(0u), any_hits(0u), safe_hits(0u), vb_clean(0u), bk_leap(0u), bb_safe(0u), crunch_m(0u);
+    if (st.bar == 0) {
+        const MaskT pair_reach = (made >> d) | (~b1 & (made >> d2));
+        const MaskT fb_reach = (fb >> d) | (~b1 & ((fb >> d2) | (~b2 & (fb >> d3))));
+        const MaskT two_fb = (fb >> d) & (~b1) & (fb >> d2);
+        clean_made = (unmade_open & (pair_reach | two_fb)) | (own_blots & fb_reach);
+        any_hits = e_blots & ((occ >> d) | (~b1 & ((occ >> d2) | (~b2 & ((occ >> d3) | (~b3 & (occ >> d4)))))));
+        safe_hits = e_blots & (fb_reach | (unmade_open & pair_reach));
+        vb_clean = (clean_made & vuln_blots) | (safe_dest & ((vuln_blots >> d) | (~b1 & (vuln_blots >> d2))));
+        const MaskT back_bit(st.back_bit), back_blots(st.back_blots), outer_occ(st.outer_occ);
+        bk_leap = escape18 & ((back_bit >> d) | (~b1 & ((back_bit >> d2) | (~b2 & ((back_bit >> d3) | (~b3 & (back_bit >> d4)))))));
+        bb_safe = join_or_safe & ((back_blots >> d) | (~b1 & ((back_blots >> d2) | (~b2 & (back_blots >> d3)))));
+        if (st.outer_occ != 0) {
+            if (st.single_lone_outer) {
+                const MaskT full4 = open24 & (~b1) & (~b2) & (~b3) & (outer_occ >> d4);
+                crunch_m = ~(full4.nonempty());
+            } else {
+                const MaskT m1 = open24 & (outer_occ >> d);
+                crunch_m = ~(m1.nonempty());
+            }
+        }
+    } else if (st.bar == 1) {
+        const MaskT bar_bit(1u << 24);
+        const MaskT ed = open24 & (bar_bit >> d);
+        const MaskT ed_ok = ed.nonempty();
+        const MaskT ed_cont = open24 & ((ed >> d) | (~b1 & ((ed >> d2) | (~b2 & (ed >> d3)))));
+        const MaskT fb_r2 = (fb >> d) | (~b1 & (fb >> d2));
+        clean_made = ed_ok & ((unmade_open & ((ed & (fb >> d)) | (made >> d))) | (own_blots & (ed | ed_cont | fb_r2)));
+        any_hits = e_blots & (ed | (ed_ok & (ed_cont | fb_r2 | (occ >> d))));
+        safe_hits = e_blots & ((own_blots & ed) | (ed_ok & ((unmade_open & ed & (fb >> d)) | fb_r2)));
+        vb_clean = ed_ok & ((clean_made & vuln_blots) | (safe_dest & (vuln_blots >> d)));
+        bk_leap = escape18 & ed_cont;
+        bb_safe = join_or_safe & (ed | ed_cont);
+        crunch_m = ~ed_ok;
+    } else {
+        const MaskT bar_bit(1u << 24);
+        const MaskT ed = open24 & (bar_bit >> d);
+        const MaskT ed_ok = ed.nonempty();
+        clean_made = unmade_open & ed;
+        any_hits = e_blots & ed;
+        safe_hits = e_blots & ed;
+        vb_clean = clean_made & vuln_blots;
+        if (st.bar == 2) {
+            bk_leap = escape18 & ((ed >> d) | (~b1 & (ed >> d2)));
+        }
+        crunch_m = ~ed_ok;
     }
 
+    acc.make_home  += hit_fn(clean_made & MaskT(0x3Fu), active_mask);
+    acc.make_gold  += hit_fn(clean_made & MaskT(0x1Cu), active_mask);
+    acc.make_prime += hit_fn(clean_made & MaskT(0x3F0u), active_mask);
+    acc.make_front += hit_fn(clean_made & MaskT(st.front_prime_zone), active_mask);
+    acc.ext_prime  += hit_fn(clean_made & MaskT(st.prime_adj_mask), active_mask);
+    acc.pt_on_head += hit_fn(clean_made & e_blots & MaskT(0xFFFu), active_mask);
+    acc.safe_hit   += hit_fn(safe_hits, active_mask);
+    acc.hit_home   += hit_fn(any_hits & MaskT(0xFFu), active_mask);
+    acc.clean_vuln += hit_fn(vb_clean, active_mask);
+    acc.back_leap  += hit_fn(bk_leap, active_mask);
+    acc.back_join  += hit_fn(bb_safe, active_mask);
+    acc.crunch     += hit_fn(crunch_m, active_mask);
+    acc.builder_dup += pop12_fn(clean_made, active_mask);
+}
+
+template <typename MaskT, typename HitFn, typename Pop12Fn>
+inline void eval_constructive_unlike(
+    const ConstructiveSetup& st, MaskT h, MaskT l, unsigned active_mask,
+    HitFn hit_fn, Pop12Fn pop12_fn, ConstructiveAccum& acc)
+{
+    const MaskT s = h + l;
+    const MaskT e_blocks(st.e_blocks), e_blots(st.e_blots);
+    const MaskT open_hl = ~((e_blocks >> h) & (e_blocks >> l));
+    const MaskT open24(st.open24), unmade_open(st.unmade_open), own_blots(st.own_blots);
+    const MaskT fb(st.fb), occ(st.occ);
+    const MaskT vuln_blots(st.vuln_blots), safe_dest(st.safe_dest);
+    const MaskT escape18(st.escape18), join_or_safe(st.join_or_safe);
+
+    MaskT clean_made(0u), any_hits(0u), safe_hits(0u), vb_clean(0u), bk_leap(0u), bb_safe(0u), crunch_m(0u);
+    if (st.bar == 0) {
+        const MaskT fb_h = fb >> h, fb_l = fb >> l, fb_s = open_hl & (fb >> s);
+        clean_made = (unmade_open & fb_h & fb_l) | (own_blots & (fb_h | fb_l | fb_s));
+        any_hits = e_blots & ((occ >> h) | (occ >> l) | (open_hl & (occ >> s)));
+        safe_hits = e_blots & (fb_h | fb_l | fb_s | clean_made);
+        vb_clean = (clean_made & vuln_blots) |
+                   (safe_dest & ((vuln_blots >> h) | (vuln_blots >> l) | (open_hl & (vuln_blots >> s))));
+        const MaskT back_bit(st.back_bit), back_blots(st.back_blots), outer_occ(st.outer_occ);
+        bk_leap = escape18 & ((back_bit >> h) | (back_bit >> l) | (open_hl & (back_bit >> s)));
+        bb_safe = join_or_safe & ((back_blots >> h) | (back_blots >> l) | (open_hl & (back_blots >> s)));
+        if (st.outer_occ != 0) {
+            if (st.single_lone_outer) {
+                const MaskT full2 = open24 & open_hl & (outer_occ >> s);
+                crunch_m = ~(full2.nonempty());
+            } else {
+                const MaskT any_out = open24 & ((outer_occ >> h) | (outer_occ >> l));
+                crunch_m = ~(any_out.nonempty());
+            }
+        }
+    } else if (st.bar == 1) {
+        const MaskT bar_bit(1u << 24);
+        const MaskT eh = open24 & (bar_bit >> h), el = open24 & (bar_bit >> l);
+        const MaskT eh_ok = eh.nonempty(), el_ok = el.nonempty();
+        const MaskT step_both = open24 & (((eh >> l) & eh_ok) | ((el >> h) & el_ok));
+        const MaskT fb_2nd = (eh_ok & (fb >> l)) | (el_ok & (fb >> h));
+        const MaskT occ_2nd = (eh_ok & (occ >> l)) | (el_ok & (occ >> h));
+        clean_made = (unmade_open & ((eh & (fb >> l)) | (el & (fb >> h)))) |
+                     (own_blots & (eh | el | step_both | fb_2nd));
+        any_hits = e_blots & (eh | el | step_both | occ_2nd);
+        safe_hits = e_blots & (clean_made | fb_2nd);
+        vb_clean = (clean_made & vuln_blots) |
+                   (safe_dest & ((eh_ok & (vuln_blots >> l)) | (el_ok & (vuln_blots >> h))));
+        bk_leap = escape18 & step_both;
+        bb_safe = join_or_safe & (eh | el | step_both);
+        crunch_m = ~((eh | el).nonempty());
+    } else {
+        const MaskT bar_bit(1u << 24);
+        const MaskT eh = open24 & (bar_bit >> h), el = open24 & (bar_bit >> l);
+        clean_made = own_blots & (eh | el);
+        any_hits = e_blots & (eh | el);
+        safe_hits = clean_made & e_blots;
+        vb_clean = clean_made & vuln_blots;
+        crunch_m = ~((eh | el).nonempty());
+    }
+
+    acc.make_home   += 2 * hit_fn(clean_made & MaskT(0x3Fu), active_mask);
+    acc.make_gold   += 2 * hit_fn(clean_made & MaskT(0x1Cu), active_mask);
+    acc.make_prime  += 2 * hit_fn(clean_made & MaskT(0x3F0u), active_mask);
+    acc.make_front  += 2 * hit_fn(clean_made & MaskT(st.front_prime_zone), active_mask);
+    acc.ext_prime   += 2 * hit_fn(clean_made & MaskT(st.prime_adj_mask), active_mask);
+    acc.pt_on_head  += 2 * hit_fn(clean_made & e_blots & MaskT(0xFFFu), active_mask);
+    acc.safe_hit    += 2 * hit_fn(safe_hits, active_mask);
+    acc.hit_home    += 2 * hit_fn(any_hits & MaskT(0xFFu), active_mask);
+    acc.clean_vuln  += 2 * hit_fn(vb_clean, active_mask);
+    acc.back_leap   += 2 * hit_fn(bk_leap, active_mask);
+    acc.back_join   += 2 * hit_fn(bb_safe, active_mask);
+    acc.crunch      += 2 * hit_fn(crunch_m, active_mask);
+    acc.builder_dup += 2 * pop12_fn(clean_made, active_mask);
+}
+
+static void compute_constructive16_side(
+    const Board& board, const ContactPointMasks& side, float* out16, bool force_scalar = false)
+{
+    ConstructiveSetup st{};
+    st.bar = board[25];
+    st.opp_bar = board[0];
+    st.occ = side.occupied;
+    st.made = side.made;
+    st.e_blots = side.enemy_blots;
+    st.e_blocks = side.enemy_blocks;
+    const unsigned e_occ = st.e_blots | st.e_blocks;
+    st.own_blots = st.occ ^ st.made;
+    st.fb = st.own_blots | side.spares3;
+    st.open24 = (~st.e_blocks) & 0xFFFFFFu;
+    st.unmade_open = st.open24 & (~st.made);
+
+    const int opp_rear_pt = (st.opp_bar > 0)
+        ? 0
+        : (e_occ ? highest_set_point(e_occ & (0u - e_occ)) : 25);
+    st.front_prime_zone = (opp_rear_pt < 12) ? (0xFFFu & ~((1u << opp_rear_pt) - 1u)) : 0u;
+    st.prime_adj_mask = 0xFFEu & (
+        ((st.made << 1) & (st.made << 2)) |
+        ((st.made << 1) & (st.made >> 1)) |
+        ((st.made >> 1) & (st.made >> 2)));
+
+    const unsigned opp_direct = (((st.opp_bar > 0) ? 0x3Fu : 0u) |
+        (e_occ << 1) | (e_occ << 2) | (e_occ << 3) |
+        (e_occ << 4) | (e_occ << 5) | (e_occ << 6)) & 0xFFFFFFu;
+    st.vuln_blots = st.own_blots & opp_direct;
+    st.safe_dest = st.made | (st.open24 & (~opp_direct));
+
+    const int back_pt = (st.bar > 0) ? 25 : highest_set_point(st.occ);
+    st.back_bit = (back_pt >= 19) ? (1u << (back_pt - 1)) : 0u;
+    st.escape18 = st.open24 & 0x3FFFFu;
+    st.back_blots = (st.bar == 1) ? (1u << 24) : ((st.bar == 0) ? (st.own_blots & 0xFC0000u) : 0u);
+    st.join_or_safe = (st.occ | (st.escape18 & (~opp_direct))) & st.open24;
+    st.outer_occ = (st.occ & ~0x3Fu) | ((st.bar > 0) ? (1u << 24) : 0u);
+    st.single_lone_outer = (st.bar == 0) && (st.outer_occ != 0) &&
+                           ((st.outer_occ & (st.outer_occ - 1)) == 0) &&
+                           ((st.outer_occ & st.made) == 0);
+
+    ConstructiveAccum acc{};
+#if defined(__AVX2__)
+    if (!force_scalar) {
+        const auto hit_fn = [](RollMasks m, unsigned mask) { return rollmask_hits_masked(m, mask); };
+        const auto pop12_fn = [](RollMasks m, unsigned mask) { return rollmask_popcnt12_sum_masked(m, mask); };
+        const RollMasks die = _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 32, 32);
+        eval_constructive_doubles(st, die, 0x3Fu, hit_fn, pop12_fn, acc);
+        const RollMasks high0 = _mm256_setr_epi32(2, 3, 3, 4, 4, 4, 5, 5);
+        const RollMasks low0  = _mm256_setr_epi32(1, 1, 2, 1, 2, 3, 1, 2);
+        eval_constructive_unlike(st, high0, low0, 0xFFu, hit_fn, pop12_fn, acc);
+        const RollMasks high1 = _mm256_setr_epi32(5, 5, 6, 6, 6, 6, 6, 32);
+        const RollMasks low1  = _mm256_setr_epi32(3, 4, 1, 2, 3, 4, 5, 32);
+        eval_constructive_unlike(st, high1, low1, 0x7Fu, hit_fn, pop12_fn, acc);
+    } else
+#endif
+    {
+        const auto hit_fn = [](ScalarRollMask m, unsigned mask) { return m.hit_rolls_masked(mask); };
+        const auto pop12_fn = [](ScalarRollMask m, unsigned mask) { return m.popcnt12_sum_masked(mask); };
+        for (unsigned d = 1; d <= 6; ++d) {
+            eval_constructive_doubles(st, ScalarRollMask(d), 1u, hit_fn, pop12_fn, acc);
+        }
+        for (unsigned h = 2; h <= 6; ++h) {
+            for (unsigned l = 1; l < h; ++l) {
+                eval_constructive_unlike(st, ScalarRollMask(h), ScalarRollMask(l), 1u, hit_fn, pop12_fn, acc);
+            }
+        }
+    }
+
+    constexpr float inv36 = 1.0f / 36.0f;
+    out16[0]  = static_cast<float>(acc.make_home) * inv36;
+    out16[1]  = static_cast<float>(acc.make_gold) * inv36;
+    out16[2]  = static_cast<float>(acc.make_prime) * inv36;
+    out16[3]  = static_cast<float>(acc.make_front) * inv36;
+    out16[4]  = static_cast<float>(acc.ext_prime) * inv36;
+    out16[5]  = static_cast<float>(acc.pt_on_head) * inv36;
+    out16[6]  = static_cast<float>(acc.safe_hit) * inv36;
+    out16[7]  = static_cast<float>(acc.hit_home) * inv36;
+    out16[8]  = (st.vuln_blots == 0) ? 1.0f : (static_cast<float>(acc.clean_vuln) * inv36);
+    out16[9]  = (back_pt <= 18) ? 1.0f : (static_cast<float>(acc.back_leap) * inv36);
+    out16[10] = (st.back_blots == 0 && st.bar <= 1) ? 1.0f : (static_cast<float>(acc.back_join) * inv36);
+
+    const int blocked_home = popcnt24_u32((st.e_blocks >> 18) & 0x3Fu);
+    if (st.bar == 0) {
+        out16[11] = 1.0f;
+    } else if (st.bar == 1) {
+        out16[11] = static_cast<float>(36 - blocked_home * blocked_home) * inv36;
+    } else {
+        const int open_home = 6 - blocked_home;
+        out16[11] = static_cast<float>(open_home * open_home) * inv36;
+    }
+
+    out16[12] = static_cast<float>(acc.crunch) * inv36;
+    const float dup = static_cast<float>(acc.builder_dup) * (1.0f / 72.0f);
+    out16[13] = dup > 1.0f ? 1.0f : dup;
+
+    const int vb_home  = popcnt24_u32(st.vuln_blots & 0x3Fu);
+    const int vb_outer = popcnt24_u32((st.vuln_blots >> 6) & 0x3Fu);
+    const int vb_mid   = popcnt24_u32((st.vuln_blots >> 12) & 0x3Fu);
+    const int vb_back  = popcnt24_u32((st.vuln_blots >> 18) & 0x3Fu);
+    const float vb_w = (1.5f * vb_home + 1.25f * vb_outer + 1.0f * vb_mid + 0.6f * vb_back) * 0.25f;
+    out16[14] = vb_w > 1.5f ? 1.5f : vb_w;
+
+    const unsigned m12 = st.made & 0xFFFu;
+    const int prime_len = max_prime_run24(m12);
+    float prime_trap = 0.0f;
+    if (prime_len >= 2) {
+        unsigned run_m = m12 & (m12 >> 1);
+        if (prime_len >= 3) run_m &= (m12 >> 2);
+        if (prime_len >= 4) run_m &= (m12 >> 3);
+        const int prime_lo_pt = highest_set_point(run_m); // lowest point of highest run
+        const int prime_hi_pt = prime_lo_pt + std::min(prime_len, 4) - 1;
+        int trapped = st.opp_bar;
+        for (int pt = 1; pt < prime_hi_pt; ++pt) {
+            if (board[pt] < 0) trapped -= board[pt];
+        }
+        const float trap_f = trapped >= 3 ? 1.0f : (static_cast<float>(trapped) * (1.0f / 3.0f));
+        prime_trap = (static_cast<float>(prime_len) * (1.0f / 6.0f)) * trap_f;
+    }
+    out16[15] = prime_trap;
+}
+
+} // namespace
+
+void compute_constructive16_for_test(
+    const Board& board, float* player16, float* opponent16, bool force_scalar)
+{
     const Board flipped = flip(board);
+#if defined(__AVX2__)
+    const auto [player, opponent] = force_scalar
+        ? std::make_pair(contact_point_masks(board), contact_point_masks(flipped))
+        : both_contact_point_masks(board);
+#else
+    const auto player = contact_point_masks(board);
+    const auto opponent = contact_point_masks(flipped);
+#endif
+    compute_constructive16_side(board, player, player16, force_scalar);
+    compute_constructive16_side(flipped, opponent, opponent16, force_scalar);
+}
 
-    // Initialize escape tables once
+ContactAux56Meta compute_contact_aux_88(
+    const Board& board, float* out88, bool save_checker_tactics)
+{
+    const Board flipped = flip(board);
+#if defined(__AVX2__)
+    const auto [player, opponent] = both_contact_point_masks(board);
+#else
+    const auto player = contact_point_masks(board);
+    const auto opponent = contact_point_masks(flipped);
+#endif
     init_escape_tables();
+    contact_half(board, player, opponent.made, out88);
+    contact_half(flipped, opponent, player.made, out88 + 26);
+    if (save_checker_tactics) {
+        remember_checker_contact_inputs(board, out88, out88 + 26);
+    }
+    const auto meta = fill_ext56_tail_and_meta(board, player, opponent, out88);
+    compute_constructive16_side(board, player, out88 + 56, false);
+    compute_constructive16_side(flipped, opponent, out88 + 72, false);
+    return meta;
+}
 
-    // Count borne-off checkers
-    int player_off = player_borne_off(board);
-    int opp_off = opponent_borne_off(board);
+ContactAux56Meta compute_contact_aux_88_delta(
+    const Board& board, const Board& base, uint32_t changed_mask24,
+    const float* saved_aux88, int base_front_in_opp_view,
+    float* out88, bool save_checker_tactics)
+{
+    bool same_opponent = (board[0] == base[0]);
+    for (unsigned bits = changed_mask24; same_opponent && bits; bits &= bits - 1) {
+        const int point = highest_set_point(bits & (0u - bits));
+        same_opponent = (board[point] >= 0 && base[point] >= 0);
+    }
+    const Board flipped = flip(board);
+#if defined(__AVX2__)
+    const auto [player, opponent] = both_contact_point_masks(board);
+#else
+    const auto player = contact_point_masks(board);
+    const auto opponent = contact_point_masks(flipped);
+#endif
+    init_escape_tables();
+    contact_half(board, player, opponent.made, out88);
+    contact_half(flipped, opponent, player.made, out88 + 26,
+                 same_opponent ? (saved_aux88 + 26) : nullptr,
+                 base_front_in_opp_view);
+    if (save_checker_tactics) {
+        remember_checker_contact_inputs(board, out88, out88 + 26);
+    }
+    const auto meta = fill_ext56_tail_and_meta(board, player, opponent, out88);
+    compute_constructive16_side(board, player, out88 + 56, false);
+    compute_constructive16_side(flipped, opponent, out88 + 72, false);
+    return meta;
+}
 
-    // Simple features (cheap)
-    auto exit_probs = prob_no_enter_from_bar(board);
-    auto fwd_anchors = forward_anchor_points(board);
-    int p_back_esc = back_escapes(board);
-    int o_back_esc = back_escapes(flipped);
-    int p_max_pt = max_point(board);
-    int o_max_pt = max_point(flipped);
-    int p_max_anch = max_anchor_point(board);
-    int o_max_anch = max_anchor_point(flipped);
+namespace {
+// 12 exact O(1) backgame / snake / massive / containment tactical features per side:
+//   [0]  far_prime_len            : longest consecutive made-point run on opponent half (13..24) / 6
+//   [1]  far_prime_front          : forward progress of far prime (25 - best_lo) / 12 (if len >= 3)
+//   [2]  stragglers_behind_far    : opponent checkers trapped behind best_lo, min(c, 4) / 4
+//   [3]  far_prime_jump_lock      : single-die leap impossibility ((best_hi + 1 - closest_straggler) - 3) / 5
+//   [4]  far_prime_roll_health    : rear/internal spares + builders ready to roll snake forward / 6
+//   [5]  opp_crunch_vs_snake      : trapped-side home crunch (pts 19..24) * far_prime_len
+//   [6]  own_deep_crunch          : excess checkers buried on pts 1-2 (+ half excess on pt 3) / 10
+//   [7]  high_counter_prime       : golden prime points (4..7, 3, 8..9 vs 1..2) made score / 7.5
+//   [8]  anchor_mass_structure    : made anchors on 19..24 + 0.25 * max(0, back_chk - 4) / 6
+//   [9]  anchor_depth_profile     : depth-weighted anchor profile on 19..24 / 5.5
+//   [10] back_blots_and_strip_risk: vulnerable blots in 19..24 + 2*bar + 0.4*stripped_anchors / 5
+//   [11] outfield_builders_timing : builders in 4..13 + clamped pip timing margin
+inline void compute_bg12_side(const Board& b, int p_pips, int o_pips, float* __restrict out12) {
+    int run = 0, best = 0, best_lo = 25;
+    int anchors = 0, back_chk = b[25], back_blots = 0, stripped_anc = 0;
+    int opp_home_chk = 0;
+    for (int pt = 13; pt <= 24; ++pt) {
+        const int v = b[pt];
+        if (v >= 2) {
+            ++run;
+            if (run > best) {
+                best = run;
+                best_lo = pt - run + 1;
+            }
+        } else {
+            run = 0;
+        }
+        if (pt >= 19) {
+            if (v >= 2) {
+                ++anchors;
+                if (v == 2) ++stripped_anc;
+            } else if (v == 1) {
+                ++back_blots;
+            }
+            if (v > 0) back_chk += v;
+            else if (v < 0) opp_home_chk -= v;
+        }
+    }
 
-    // Hitting shots (expensive but no redundant computation to eliminate)
-    int p_shots = hitting_shots(board);
-    int o_shots = hitting_shots(flipped);
-    int p_dbl_shots = double_hitting_shots(board);
-    int o_dbl_shots = double_hitting_shots(flipped);
+    float f_len = static_cast<float>(std::min(best, 6)) * (1.0f / 6.0f);
+    float f_front = 0.0f, f_strag = 0.0f, f_lock = 0.0f, f_health = 0.0f, f_snake_crunch = 0.0f;
+    if (best >= 3) {
+        const int best_hi = best_lo + best - 1;
+        f_front = static_cast<float>(25 - best_lo) * (1.0f / 12.0f);
+        int strag = b[0];
+        int closest_strag = (b[0] > 0) ? 0 : -1;
+        for (int pt = 1; pt < best_lo; ++pt) {
+            if (b[pt] < 0) {
+                strag -= b[pt];
+                closest_strag = pt;
+            }
+        }
+        f_strag = static_cast<float>(std::min(strag, 4)) * 0.25f;
+        if (strag >= 1 && closest_strag >= 0) {
+            const int jump_need = (best_hi + 1) - closest_strag; // >= 7 => cannot leap in 1 die!
+            const int clamped_j = std::clamp(jump_need - 3, 0, 5);
+            f_lock = static_cast<float>(clamped_j) * 0.2f;
+            const float oh = std::min(1.5f, static_cast<float>(opp_home_chk) * 0.1f);
+            f_snake_crunch = oh * f_len;
+        }
+        const int rear_spares = std::max(0, b[best_hi] - 2);
+        int inner_spares = 0;
+        for (int pt = best_lo; pt < best_hi; ++pt) inner_spares += std::max(0, b[pt] - 2);
+        int rear_builders = 0;
+        for (int pt = best_hi + 1; pt <= std::min(24, best_hi + 6); ++pt) {
+            if (b[pt] > 0) rear_builders += std::min(b[pt], 2);
+        }
+        const float strip_pen = (b[best_hi] == 2) ? 1.0f : 0.0f;
+        const float raw_h = (1.5f * rear_spares + 0.75f * inner_spares + 0.8f * rear_builders - strip_pen) * (1.0f / 6.0f);
+        f_health = std::clamp(raw_h, -0.25f, 1.5f);
+    }
 
-    // Compute all GNUbg features for player using precomputed data
-    int p_break_contact, p_free_pip, p_piploss, p_mobility_val, p_moment2_val, p_enter, p_timing_val, p_backrescapes;
-    float p_acontain, p_contain, p_backbone_val, p_backg_val, p_backg1_val;
-    compute_side_features(board, p_opp_back, player_hb, opp_hb,
-        p_break_contact, p_free_pip, p_piploss, p_acontain, p_contain,
-        p_mobility_val, p_moment2_val, p_enter, p_timing_val,
-        p_backbone_val, p_backg_val, p_backg1_val, p_backrescapes);
+    const int c1 = std::max(0, b[1] - 2);
+    const int c2 = std::max(0, b[2] - 2);
+    const int c3 = std::max(0, b[3] - 3);
+    const float own_crunch = (static_cast<float>(c1 + c2) + 0.5f * static_cast<float>(c3)) * 0.1f;
 
-    // Compute all GNUbg features for opponent using precomputed data
-    int o_break_contact, o_free_pip, o_piploss, o_mobility_val, o_moment2_val, o_enter, o_timing_val, o_backrescapes;
-    float o_acontain, o_contain, o_backbone_val, o_backg_val, o_backg1_val;
-    compute_side_features(flipped, o_opp_back, flipped_player_hb, flipped_opp_hb,
-        o_break_contact, o_free_pip, o_piploss, o_acontain, o_contain,
-        o_mobility_val, o_moment2_val, o_enter, o_timing_val,
-        o_backbone_val, o_backg_val, o_backg1_val, o_backrescapes);
+    const int gold_made = (b[4] >= 2) + (b[5] >= 2) + (b[6] >= 2) + (b[7] >= 2);
+    const int mid_made  = (b[8] >= 2) + (b[9] >= 2);
+    const int deep_made = (b[1] >= 2) + (b[2] >= 2);
+    const float counter_prime = (1.25f * gold_made + 1.0f * (b[3] >= 2) + 0.75f * mid_made + 0.35f * deep_made) * (1.0f / 7.5f);
 
-    // === Player 1 features [96-121] ===
-    inputs[96]  = board[25] / 2.0f;  // bar
-    inputs[97]  = player_off >= 5 ? 1.0f : player_off / 5.0f;
-    inputs[98]  = player_off >= 10 ? 1.0f : (player_off <= 5 ? 0.0f : (player_off - 5) / 5.0f);
-    inputs[99]  = player_off <= 10 ? 0.0f : (player_off - 10) / 5.0f;
-    inputs[100] = exit_probs.player;                                          // I_ENTER2
-    inputs[101] = fwd_anchors.player == 0 ? 2.0f : fwd_anchors.player / 6.0f; // I_FORWARD_ANCHOR
-    inputs[102] = p_shots / 36.0f;                                            // I_P1
-    inputs[103] = p_dbl_shots / 36.0f;                                        // I_P2
-    inputs[104] = p_back_esc / 36.0f;                                         // I_BACKESCAPES
-    inputs[105] = p_max_pt / 24.0f;                                           // I_BACK_CHEQUER
-    inputs[106] = p_max_anch / 24.0f;                                         // I_BACK_ANCHOR
-    inputs[107] = p_break_contact / 167.0f;                                   // I_BREAK_CONTACT
-    inputs[108] = p_free_pip / 100.0f;                                        // I_FREEPIP
-    inputs[109] = p_piploss / (12.0f * 36.0f);                                // I_PIPLOSS
-    inputs[110] = p_acontain;                                                  // I_ACONTAIN
-    inputs[111] = p_acontain * p_acontain;                                     // I_ACONTAIN2
-    inputs[112] = p_contain;                                                   // I_CONTAIN
-    inputs[113] = p_contain * p_contain;                                       // I_CONTAIN2
-    inputs[114] = p_mobility_val / 3600.0f;                                    // I_MOBILITY
-    inputs[115] = p_moment2_val / 400.0f;                                      // I_MOMENT2
-    inputs[116] = p_enter / (36.0f * (49.0f / 6.0f));                          // I_ENTER
-    inputs[117] = p_timing_val / 100.0f;                                       // I_TIMING
-    inputs[118] = p_backbone_val;                                              // I_BACKBONE
-    inputs[119] = p_backg_val;                                                 // I_BACKG
-    inputs[120] = p_backg1_val;                                                // I_BACKG1
-    inputs[121] = p_backrescapes / 36.0f;                                      // I_BACKRESCAPES
+    const float anc_mass = (static_cast<float>(anchors) + 0.25f * static_cast<float>(std::max(0, back_chk - 4))) * (1.0f / 6.0f);
+    const float anc_depth = (
+        2.0f * (b[24] >= 2) + 1.7f * (b[23] >= 2) + 1.4f * (b[22] >= 2) +
+        1.0f * (b[21] >= 2) + 0.7f * (b[20] >= 2) + 0.4f * (b[19] >= 2)
+    ) * (1.0f / 5.5f);
 
-    // === Player 2 features [218-243] ===
-    inputs[P2_OFFSET + 96]  = board[0] / 2.0f;  // bar (index 218)
-    inputs[P2_OFFSET + 97]  = opp_off >= 5 ? 1.0f : opp_off / 5.0f;
-    inputs[P2_OFFSET + 98]  = opp_off >= 10 ? 1.0f : (opp_off <= 5 ? 0.0f : (opp_off - 5) / 5.0f);
-    inputs[P2_OFFSET + 99]  = opp_off <= 10 ? 0.0f : (opp_off - 10) / 5.0f;
-    inputs[P2_OFFSET + 100] = exit_probs.opponent;
-    inputs[P2_OFFSET + 101] = fwd_anchors.opponent == 0 ? 2.0f : fwd_anchors.opponent / 6.0f;
-    inputs[P2_OFFSET + 102] = o_shots / 36.0f;
-    inputs[P2_OFFSET + 103] = o_dbl_shots / 36.0f;
-    inputs[P2_OFFSET + 104] = o_back_esc / 36.0f;
-    inputs[P2_OFFSET + 105] = o_max_pt / 24.0f;
-    inputs[P2_OFFSET + 106] = o_max_anch / 24.0f;
-    inputs[P2_OFFSET + 107] = o_break_contact / 167.0f;
-    inputs[P2_OFFSET + 108] = o_free_pip / 100.0f;
-    inputs[P2_OFFSET + 109] = o_piploss / (12.0f * 36.0f);
-    inputs[P2_OFFSET + 110] = o_acontain;
-    inputs[P2_OFFSET + 111] = o_acontain * o_acontain;
-    inputs[P2_OFFSET + 112] = o_contain;
-    inputs[P2_OFFSET + 113] = o_contain * o_contain;
-    inputs[P2_OFFSET + 114] = o_mobility_val / 3600.0f;
-    inputs[P2_OFFSET + 115] = o_moment2_val / 400.0f;
-    inputs[P2_OFFSET + 116] = o_enter / (36.0f * (49.0f / 6.0f));
-    inputs[P2_OFFSET + 117] = o_timing_val / 100.0f;
-    inputs[P2_OFFSET + 118] = o_backbone_val;
-    inputs[P2_OFFSET + 119] = o_backg_val;
-    inputs[P2_OFFSET + 120] = o_backg1_val;
-    inputs[P2_OFFSET + 121] = o_backrescapes / 36.0f;
+    const float blot_strip = (static_cast<float>(back_blots + 2 * b[25]) + 0.4f * static_cast<float>(stripped_anc)) * 0.2f;
 
-    return inputs;
+    int builders = 0;
+    for (int pt = 4; pt <= 13; ++pt) {
+        if (b[pt] > 0) builders += std::min(b[pt], 3);
+    }
+    const int pip_diff = std::clamp(p_pips - o_pips, -60, 160);
+    const float build_timing = 0.06f * static_cast<float>(builders) + 0.004f * static_cast<float>(pip_diff);
+
+    out12[0]  = f_len;
+    out12[1]  = f_front;
+    out12[2]  = f_strag;
+    out12[3]  = f_lock;
+    out12[4]  = f_health;
+    out12[5]  = f_snake_crunch;
+    out12[6]  = own_crunch;
+    out12[7]  = counter_prime;
+    out12[8]  = anc_mass;
+    out12[9]  = anc_depth;
+    out12[10] = blot_strip;
+    out12[11] = build_timing;
+}
+} // namespace
+
+ContactAux56Meta compute_contact_aux_bg80(
+    const Board& board, float* out80, bool save_checker_tactics)
+{
+    const Board flipped = flip(board);
+#if defined(__AVX2__)
+    const auto [player, opponent] = both_contact_point_masks(board);
+#else
+    const auto player = contact_point_masks(board);
+    const auto opponent = contact_point_masks(flipped);
+#endif
+    init_escape_tables();
+    contact_half(board, player, opponent.made, out80);
+    contact_half(flipped, opponent, player.made, out80 + 26);
+    if (save_checker_tactics) {
+        remember_checker_contact_inputs(board, out80, out80 + 26);
+    }
+    const auto meta = fill_ext56_tail_and_meta(board, player, opponent, out80);
+    compute_bg12_side(board, meta.p_pips, meta.o_pips, out80 + 56);
+    compute_bg12_side(flipped, meta.o_pips, meta.p_pips, out80 + 68);
+    return meta;
+}
+
+ContactAux56Meta compute_contact_aux_bg80_delta(
+    const Board& board, const Board& base, uint32_t changed_mask24,
+    const float* saved_aux80, int base_front_in_opp_view,
+    float* out80, bool save_checker_tactics)
+{
+    bool same_opponent = (board[0] == base[0]);
+    for (unsigned bits = changed_mask24; same_opponent && bits; bits &= bits - 1) {
+        const int point = highest_set_point(bits & (0u - bits));
+        same_opponent = (board[point] >= 0 && base[point] >= 0);
+    }
+    const Board flipped = flip(board);
+#if defined(__AVX2__)
+    const auto [player, opponent] = both_contact_point_masks(board);
+#else
+    const auto player = contact_point_masks(board);
+    const auto opponent = contact_point_masks(flipped);
+#endif
+    init_escape_tables();
+    contact_half(board, player, opponent.made, out80);
+    contact_half(flipped, opponent, player.made, out80 + 26,
+                 same_opponent ? (saved_aux80 + 26) : nullptr,
+                 base_front_in_opp_view);
+    if (save_checker_tactics) {
+        remember_checker_contact_inputs(board, out80, out80 + 26);
+    }
+    const auto meta = fill_ext56_tail_and_meta(board, player, opponent, out80);
+    compute_bg12_side(board, meta.p_pips, meta.o_pips, out80 + 56);
+    compute_bg12_side(flipped, meta.o_pips, meta.p_pips, out80 + 68);
+    return meta;
+}
+
+ContactAux56Meta compute_contact_aux_bg112(
+    const Board& board, float* out112, bool save_checker_tactics)
+{
+    const Board flipped = flip(board);
+#if defined(__AVX2__)
+    const auto [player, opponent] = both_contact_point_masks(board);
+#else
+    const auto player = contact_point_masks(board);
+    const auto opponent = contact_point_masks(flipped);
+#endif
+    init_escape_tables();
+    contact_half(board, player, opponent.made, out112);
+    contact_half(flipped, opponent, player.made, out112 + 26);
+    if (save_checker_tactics) {
+        remember_checker_contact_inputs(board, out112, out112 + 26);
+    }
+    const auto meta = fill_ext56_tail_and_meta(board, player, opponent, out112);
+    compute_constructive16_side(board, player, out112 + 56, false);
+    compute_constructive16_side(flipped, opponent, out112 + 72, false);
+    compute_bg12_side(board, meta.p_pips, meta.o_pips, out112 + 88);
+    compute_bg12_side(flipped, meta.o_pips, meta.p_pips, out112 + 100);
+    return meta;
+}
+
+ContactAux56Meta compute_contact_aux_bg112_delta(
+    const Board& board, const Board& base, uint32_t changed_mask24,
+    const float* saved_aux112, int base_front_in_opp_view,
+    float* out112, bool save_checker_tactics)
+{
+    bool same_opponent = (board[0] == base[0]);
+    for (unsigned bits = changed_mask24; same_opponent && bits; bits &= bits - 1) {
+        const int point = highest_set_point(bits & (0u - bits));
+        same_opponent = (board[point] >= 0 && base[point] >= 0);
+    }
+    const Board flipped = flip(board);
+#if defined(__AVX2__)
+    const auto [player, opponent] = both_contact_point_masks(board);
+#else
+    const auto player = contact_point_masks(board);
+    const auto opponent = contact_point_masks(flipped);
+#endif
+    init_escape_tables();
+    contact_half(board, player, opponent.made, out112);
+    contact_half(flipped, opponent, player.made, out112 + 26,
+                 same_opponent ? (saved_aux112 + 26) : nullptr,
+                 base_front_in_opp_view);
+    if (save_checker_tactics) {
+        remember_checker_contact_inputs(board, out112, out112 + 26);
+    }
+    const auto meta = fill_ext56_tail_and_meta(board, player, opponent, out112);
+    compute_constructive16_side(board, player, out112 + 56, false);
+    compute_constructive16_side(flipped, opponent, out112 + 72, false);
+    compute_bg12_side(board, meta.p_pips, meta.o_pips, out112 + 88);
+    compute_bg12_side(flipped, meta.o_pips, meta.p_pips, out112 + 100);
+    return meta;
+}
+
+int board_input_deltas(const Board& board, const Board& base, const float* saved_inputs,
+                       bool tesauro, int* indices, float* values, bool save_checker_tactics) {
+    unsigned changed = 0;
+    for (int i = 0; i < 24; ++i)
+        changed |= static_cast<unsigned>(board[i + 1] != base[i + 1]) << i;
+
+    float p_aux[26], o_aux[26];
+    if (tesauro) {
+        p_aux[0] = board[25] / 2.0f;
+        p_aux[1] = player_borne_off(board) / 15.0f;
+        o_aux[0] = board[0] / 2.0f;
+        o_aux[1] = opponent_borne_off(board) / 15.0f;
+    } else {
+        // Comparing bar counts alone misses siblings that hit different blots.
+        bool same_opponent = board[0] == base[0];
+        for (unsigned bits = changed; same_opponent && bits; bits &= bits - 1) {
+            const int point = highest_set_point(bits & (0u - bits));
+            same_opponent = board[point] >= 0 && base[point] >= 0;
+        }
+        int previous_front = 0;
+        if (same_opponent) {
+            for (int point = 1; point <= 24; ++point) {
+                if (base[point] > 0) {
+                    previous_front = 25 - point;
+                    break;
+                }
+            }
+        }
+        constexpr int opponent_aux_offset = EXTENDED_CONTACT_INPUTS / 2 + 24 * 4;
+        contact_aux(board, p_aux, o_aux, same_opponent ? saved_inputs + opponent_aux_offset : nullptr,
+                    previous_front);
+        if (save_checker_tactics) remember_checker_contact_inputs(board, p_aux, o_aux);
+    }
+    int count = 0;
+    auto append = [&](int index, float current) {
+        const float delta = current - saved_inputs[index];
+        if (delta != 0.0f && count < INPUT_DELTA_LIMIT) {
+            indices[count] = index;
+            values[count++] = delta;
+        }
+    };
+    const int aux_count = tesauro ? 2 : 26;
+    for (int side = 0; side < 2; ++side) {
+        const int offset = side * (96 + aux_count);
+        for (unsigned bits = changed; bits; bits &= bits - 1) {
+            const unsigned first = bits & (0u - bits);
+            const int point = highest_set_point(first);
+            const int n = side ? -board[point] : board[point];
+            const int previous = side ? -base[point] : base[point];
+            if (n <= 0 && previous <= 0) continue;
+            const float* row = point_feature_row(n);
+            for (int k = 0; k < 4; ++k) append(offset + 4 * (point - 1) + k, row[k]);
+        }
+        const float* aux = side ? o_aux : p_aux;
+        for (int k = 0; k < aux_count; ++k) append(offset + 96 + k, aux[k]);
+    }
+    return count;
 }
 
 // ======================== Game Plan Classification ========================
@@ -1635,9 +2918,11 @@ const char* game_plan_name(GamePlan gp) {
 
 GamePlan classify_game_plan(const Board& board) {
     if (is_race(board)) return GamePlan::PURERACE;
-
     auto [player_pips, opponent_pips] = pip_counts(board);
+    return classify_contact_game_plan(board, player_pips, opponent_pips);
+}
 
+GamePlan classify_contact_game_plan(const Board& board, int player_pips, int opponent_pips) {
     // Count opponent back checkers (opponent checkers in player's home board + bar)
     int n_opp_back = board[0];  // opponent on bar
     for (int i = 1; i <= 6; ++i) {

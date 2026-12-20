@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 Mark Higgins
 #pragma once
 
@@ -18,6 +18,9 @@ namespace bgbot {
 // OPPONENT: the opponent owns the cube.
 enum class CubeOwner { CENTERED, PLAYER, OPPONENT };
 
+// Stage 13 unlimited variants. The last two are experimental comparison policies.
+enum class Gammonless : uint8_t { Off, Fitted, Janowski, ZeroPrice };
+
 // Current state of the doubling cube (money game or match play).
 struct CubeInfo {
     int cube_value = 1;                      // 1, 2, 4, 8, ...
@@ -28,12 +31,15 @@ struct CubeInfo {
     bool beaver = false;                     // Beaver rule (money games only)
     int max_cube_value = 0;                  // 0 = unlimited, >0 = cap (1 = cubeless)
 
+    Gammonless gammonless = Gammonless::Off;
+    bool singles_only() const { return gammonless != Gammonless::Off; }
+
     bool is_money() const { return match.is_money(); }
 
     // Is Jacoby rule currently active? Only when: money game + Jacoby enabled +
     // cube has never been turned (centered). Once the cube is turned, gammons count.
     bool jacoby_active() const {
-        return jacoby && is_money() && owner == CubeOwner::CENTERED;
+        return !singles_only() && jacoby && is_money() && owner == CubeOwner::CENTERED;
     }
 };
 
@@ -54,6 +60,7 @@ inline CubeInfo flip_cube_perspective(const CubeInfo& cube) {
     opp.match = cube.match.flip();
     opp.cube_x_override = cube.cube_x_override;
     opp.jacoby = cube.jacoby;
+    opp.gammonless = cube.gammonless;
     opp.beaver = cube.beaver;
     opp.max_cube_value = cube.max_cube_value;
     return opp;
@@ -71,10 +78,20 @@ inline bool can_double(const CubeInfo& ci) {
     return ci.owner == CubeOwner::CENTERED || ci.owner == CubeOwner::PLAYER;
 }
 
+// Availability of an immediate beaver in the hypothetical offered branch.
+// The comparison avoids multiplying the current stake by four.
+inline bool can_beaver(const CubeInfo& ci) {
+    return ci.is_money() && ci.beaver &&
+           (ci.max_cube_value == 0 || ci.cube_value <= ci.max_cube_value / 4);
+}
+
 // True when the cube can never be turned again.
 // Used to skip all cubeful overhead (Janowski, cubeful VR, cube checks).
 // Typical use: max_cube_value=1 makes the entire game cubeless.
 inline bool cube_is_dead(const CubeInfo& ci) {
+    // A rule cap is independent of match-score cube ownership. Score-based
+    // dead cubes are handled by is_dead_cube() during conversion. A fixed
+    // match stake still uses the MET for checker play and settlement.
     return ci.max_cube_value > 0 && ci.cube_value >= ci.max_cube_value;
 }
 
@@ -95,6 +112,90 @@ inline float cubeless_equity(const std::array<float, NUM_OUTPUTS>& probs) {
     return 2.0f * probs[0] - 1.0f + probs[1] - probs[3] + probs[2] - probs[4];
 }
 
+// Epsilon within which two candidate selection values count as TIED for
+// move-selection purposes. See pick_best_with_tiebreak().
+inline constexpr float MOVE_TIE_EPSILON = 1e-6f;
+
+// Choose the best candidate index given per-candidate selection `values`
+// (higher is better) and their cubeless probability vectors, breaking ties on
+// money cubeless equity.
+//
+// WHY. The selection value can be genuinely flat across every legal move: at
+// 3-away/2-away with the cube on 2, a single, a gammon and a backgammon all
+// simply lose the match, so all 105 moves of a 5-5 came out at EXACTLY the
+// same equity (measured spread 0.000000). Selection was then arbitrary and the
+// engine happily left checkers in the opponent's home board, reporting a 3.57%
+// backgammon loss for a position whose true value is 0% -- the unlimited game,
+// where the same position has a real 0.12 equity spread, gets it right. Where
+// the primary value cannot distinguish two moves, prefer the one that is
+// better on raw cubeless merit; it costs nothing and it is what a human does.
+//
+// This does NOT change any reported equity -- only which of several
+// equal-equity moves is picked, so attributed error (and therefore PR) is
+// unchanged.
+//
+// Deterministic and order-independent: the maximum is found first, so the
+// result never depends on candidate ordering (a running-best comparison with
+// an epsilon would).
+//
+// PERSPECTIVE: this MAXIMISES, so `values` and `probs` must both be in the
+// MOVER's perspective. Some rankings (the N-ply cubeful rescore in
+// multipy.cpp) hold opponent-POV values and argmin them; applying this
+// helper there unchanged would select the WORST move in every flat
+// position. Rank the mover's own post-move probs instead.
+//
+// VR CONTRACT: rollout variance reduction requires the move the trial PLAYS
+// and the move the VR MEAN assumes to be selected by an IDENTICAL rule. Any
+// site that adopts this tie-break must be reachable from both, or luck stops
+// having zero mean and every rolled-out probability is biased.
+inline int pick_best_with_tiebreak(const float* values,
+                                   const std::array<float, NUM_OUTPUTS>* probs,
+                                   int n)
+{
+    if (n <= 0) return 0;
+    float best_v = values[0];
+    for (int i = 1; i < n; ++i) {
+        if (values[i] > best_v) best_v = values[i];
+    }
+    int best = 0;
+    float best_cl = -1e30f;
+    for (int i = 0; i < n; ++i) {
+        if (values[i] < best_v - MOVE_TIE_EPSILON) continue;
+        const float cl = cubeless_equity(probs[i]);
+        if (cl > best_cl) { best_cl = cl; best = i; }
+    }
+    return best;
+}
+
+// Cubeless value of a position expressed in the units the cubeful evaluation
+// carries: EQUITY for money, MWC for match play. The N-ply cubeful recursion
+// works entirely in MWC space for match (cl2cf_match returns MWC), so a dead
+// cube that short-circuits the Janowski interpolation must insert a cubeless
+// MWC there -- inserting money equity silently corrupts the result once it is
+// normalised (observed: a 2-ply match ND of +10.43 where +0.31 was correct).
+// Money behaviour is exactly cubeless_equity(), unchanged.
+inline float cubeless_value(const std::array<float, NUM_OUTPUTS>& probs,
+                            const CubeInfo& ci) {
+    if (ci.is_money()) return cubeless_equity(probs);
+    return cubeless_mwc(probs, ci.match.away1, ci.match.away2,
+                        ci.cube_value, ci.match.is_crawford);
+}
+
+// Cubeless anchor in the same units as the displayed cube equities, at ci's
+// stake. A match search uses MWC internally and normalizes at its boundary.
+inline float cube_vig_cubeless(const std::array<float, NUM_OUTPUTS>& probs,
+                               const CubeInfo& ci) {
+    if (ci.is_money()) return cubeless_equity(probs);
+    return mwc2eq(cubeless_value(probs, ci), ci.match.away1, ci.match.away2,
+                  ci.cube_value, ci.match.is_crawford);
+}
+
+inline float cube_vig_cubeless(const std::array<float, NUM_OUTPUTS>& probs,
+                               const CubeInfo& ci, CubeVigModel mode) {
+    return mode == CubeVigModel::BranchNet && ci.max_cube_value != 1 && ci.cube_x_override < 0.f
+           ? cube_vig_cubeless(probs, ci) : cubeless_equity(probs);
+}
+
 // Cubeless-to-cubeful conversion (Janowski interpolation).
 // E_cubeful = E_dead * (1 - x) + E_live * x
 // Returns cubeful equity normalized to cube value 1.
@@ -106,20 +207,18 @@ float cl2cf_money(const std::array<float, NUM_OUTPUTS>& probs,
 float cl2cf_money(const std::array<float, NUM_OUTPUTS>& probs,
                   CubeOwner owner, float cube_x, bool jacoby_active);
 
-// Cube efficiency (Janowski cube life index x) for a position.
-// Single canonical entry point for all cube life index calculations.
-// The 5 cubeless probabilities are passed in as well as is_race and both pip
-// counts, so a future ML-based formula can replace the current simple logic
-// without needing further call-site changes.
-//
-// Current implementation:
-//   Contact/crashed:  0.68 (probs ignored)
-//   Race:             clamp(0.55 + 0.00125 * avg_pips, 0.6, 0.7) (probs ignored)
+// Gammonless no-double value from the Stage 13 DMP readout, per current cube.
+float gammonless_no_double(float dead, const CubeInfo& ci);
+
+// Unlimited Janowski uses the calibrated contact index or the pure-race pip
+// curve. Match play and fitted residuals keep their original interpolation.
 float cube_efficiency(
     const std::array<float, NUM_OUTPUTS>& probs,
     bool is_race_pos,
     int player_pips,
-    int opponent_pips);
+    int opponent_pips,
+    CubeVigModel mode = CubeVigModel::Janowski,
+    bool is_match = false);
 
 // ---------------------------------------------------------------------------
 // Match play cubeful evaluation (Janowski in MWC space)
@@ -187,7 +286,7 @@ struct PlayerRollDetail {
     float cubeful_equity;     // Player's perspective, per-initial-cube,
                               // incorporates opponent's optimal cube decision
     // Cubeless probabilities [W, Gw, Bw, Gl, Bl] in the player's perspective,
-    // averaged over the same N-ply paths as cubeful_equity (cube-independent).
+    // averaged along the checker plays used by the cube search.
     std::array<float, NUM_OUTPUTS> probs{};
     bool is_terminal = false; // Player's move ended the game (no opponent rolls)
     bool opponent_dp = false; // Opponent has Double/Pass (game over, no opponent rolls)
@@ -200,6 +299,15 @@ struct TwoPlyDetails {
     std::vector<PlayerRollDetail> nd_player_rolls; // ND scenario: 21 entries
     std::vector<PlayerRollDetail> dt_player_rolls; // DT scenario: 21 entries
 };
+
+// Board-aware entry points for the evaluator's selected 1P model. The checker
+// keeps its parent-routed cubeless anchor. An exact settlement updates probs.
+CubeDecision evaluate_cube_vig_1ply(
+    const Board& board, std::array<float, NUM_OUTPUTS>& roller_probs,
+    const CubeInfo& cube, const Strategy& strategy, float cube_x);
+float evaluate_checker_vig_1ply(
+    const Board& endpoint, std::array<float, NUM_OUTPUTS>& mover_probs,
+    const CubeInfo& cube, const Strategy& strategy, float cube_x = -1.0f);
 
 // Compute cube decision for a pre-roll position (1-ply / raw NN).
 // `probs` are cubeless pre-roll probabilities from the player's perspective.
@@ -215,6 +323,19 @@ CubeDecision cube_decision_1ply(
     const CubeInfo& cube,
     const Board& board,
     bool is_race_pos);
+
+// Value a completed checker play, including the next roller's immediate cube
+// decision. Board, probabilities, cube and returned normalized equity are all
+// in the mover's perspective. A settled board pays out directly. A CubeInfo
+// efficiency override takes precedence over an optional precomputed index.
+float post_move_cubeful_equity_1ply(
+    const Board& board, const std::array<float, NUM_OUTPUTS>& probs,
+    const CubeInfo& cube, float cube_x = -1.0f, CubeVigModel mode = CubeVigModel::Janowski);
+
+// Same value when a caller has already resolved the index and terminal result.
+float post_move_cubeful_equity_1ply(
+    const std::array<float, NUM_OUTPUTS>& probs, const CubeInfo& cube,
+    float cube_x, GameResult result);
 
 // ---------------------------------------------------------------------------
 // N-ply cubeful evaluation
@@ -287,7 +408,13 @@ CubefulProbsAndEquity cubeful_probs_and_equity_nply(
     int n_plies,
     const MoveFilter& filter = MoveFilters::TINY,
     int n_threads = 1,
-    const Strategy* move_filter = nullptr);
+    const Strategy* move_filter = nullptr,
+    const Board* root_board = nullptr);   // root routing: the decision's pre-move board
+
+// Evaluate all legal checker endpoints using the shared decision context.
+std::vector<CubefulProbsAndEquity> cubeful_checker_endpoints_nply(
+    const Board& before, const std::vector<Board>& endpoints, const CubeInfo& cube,
+    const Strategy& strategy, int plies, int threads);
 
 // Batched version: evaluate cubeful equity for the SAME board at N-ply depth
 // against MULTIPLE cube states simultaneously. Returns one equity per cube
@@ -309,7 +436,7 @@ CubefulProbsAndEquity cubeful_probs_and_equity_nply(
 // (match play), matching the single-cube overload's return semantics.
 // probs_out: when non-null, receives the tree's cubeless pre-roll probs in
 // the player-on-roll's perspective (same convention as cubeful_probs_nply),
-// accumulated through the same traversal — no extra tree walk.
+// accumulated through the same traversal â€” no extra tree walk.
 //
 // deep_prefilter: when true, nodes strictly below the entry ply prune
 // candidates to the PubEval-top-14 before NN evaluation. Used by
@@ -328,7 +455,8 @@ void cubeful_equity_nply_multi(
     const Strategy* move_filter = nullptr,
     bool fTop = false,                       // true: caller already built ND+DT pairs
     std::array<float, NUM_OUTPUTS>* probs_out = nullptr,
-    bool deep_prefilter = false);
+    bool deep_prefilter = false,
+    const Board* root_board = nullptr);   // root routing: the decision's pre-move board
 
 // Batched cube decision: evaluate cube decisions for multiple branches that
 // share the same board.  For each input cube in `cubes`, this is exactly
@@ -361,12 +489,14 @@ CubeDecision cube_decision_nply(
     int n_plies,
     const MoveFilter& filter = MoveFilters::TINY,
     int n_threads = 1,
-    const Strategy* move_filter = nullptr);
+    const Strategy* move_filter = nullptr,
+    std::array<float, NUM_OUTPUTS>* probs_out = nullptr);
 
 // Compute full cube decision at N-ply depth, with per-roll details for the
 // first two turns (player + opponent) under the No Double scenario.
-// Requires n_plies >= 3. Populates `details` with 21 player-roll entries,
-// each containing 21 opponent-roll entries (unless terminal or opponent D/P).
+// Requires n_plies >= 2. Populates 21 player-roll entries on nonterminal
+// boards. At 3-ply and above it includes opponent rolls if play continues.
+// Both the details and probs_out come from the decision tree.
 // All equities are per-initial-cube, from the player's perspective.
 CubeDecision cube_decision_nply_with_details(
     const Board& board,
@@ -376,7 +506,8 @@ CubeDecision cube_decision_nply_with_details(
     const MoveFilter& filter,
     int n_threads,
     TwoPlyDetails& details,
-    const Strategy* move_filter = nullptr);
+    const Strategy* move_filter = nullptr,
+    std::array<float, NUM_OUTPUTS>* probs_out = nullptr);
 
 // Compute cube decision from cubeless pre-roll probabilities (Janowski conversion).
 // This is the simplest form of cubeful evaluation from any source of cubeless probs
@@ -401,6 +532,21 @@ void clear_cubeful_eval_cache();
 // Fingerprint of a cube-state array. Used for the cubeful evaluation cache
 // keys and for validating shared cube-decision caches across rollout trials.
 uint64_t cube_state_fingerprint(const CubeInfo* cubes, int n);
+
+// Multi-ply ND/DT checker-trajectory bifurcation policy (for Experiment 3):
+//   0 = SharedND (default: all cube branches share ND's checker move)
+//   1 = BifurcateTop (fork ND vs DT checker move at root roll ply only)
+//   2 = BifurcateAll (fork ND vs DT checker move at any ply where picks diverge)
+//   3 = BifurcateMargin (fork only when secondary branch regret >= margin)
+enum class NplyBifurcationPolicy : int {
+    SharedND = 0,
+    BifurcateTop = 1,
+    BifurcateAll = 2,
+    BifurcateMargin = 3,
+};
+void set_nply_bifurcation_policy(int policy, float margin = 0.003f);
+int get_nply_bifurcation_policy();
+float get_nply_bifurcation_margin();
 
 // Profiling counters for cubeful recursion (debug only)
 void reset_cubeful_counters();
